@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: read
+  actions: read     # deploy-pages lists this run's artifacts; without it the list comes back empty
   pages: write
   id-token: write
 
