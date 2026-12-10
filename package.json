@@ -1,7 +1,7 @@
 {
   "name": "axona-chat",
   "private": true,
-  "version": "0.119.0",
+  "version": "0.120.0",
   "license": "Apache-2.0",
   "type": "module",
   "scripts": {
@@ -15,7 +15,7 @@
     "test:watch": "vitest"
   },
   "dependencies": {
-    "@axona/protocol": "github:axona-net/axona-protocol#v4.170.0",
+    "@axona/protocol": "github:axona-net/axona-protocol#v4.171.0",
     "@tiptap/markdown": "^3.28.0",
     "@tiptap/react": "^3.28.0",
     "@tiptap/starter-kit": "^3.28.0",
