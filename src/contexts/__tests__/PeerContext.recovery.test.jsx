@@ -45,7 +45,13 @@ const meshUnreachable = () => {
 
 // A fake connect() result: `peerList` is mutable so a test can empty the room.
 const makeSession = (name, peerList) => {
-  const peer = { name, peers: () => peerList, onLog: () => {} };
+  // A real peer closes and SAYS so: the session replaces a node only when its
+  // close is confirmed (closed === true).
+  const peer = {
+    name, peers: () => peerList, onLog: () => {},
+    closeUrgent: vi.fn(async () => ({ handoff: 'skipped-urgent', closed: true })),
+    leave: vi.fn(async () => ({ handoff: 'none', closed: true })),
+  };
   return { peer, status: { ready: peerList.length > 0, peers: peerList.length, ms: 0, reason: 'connected' }, disconnect: vi.fn() };
 };
 

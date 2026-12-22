@@ -145,6 +145,14 @@ export const PeerProvider = ({ children }) => {
         console.error('Peer reconnection failed:', err);
         if (active) setStatus({ ready: false, peers: 0, ms: 0, reason: err?.message || 'connection-failed' });
       },
+      // The old node's transport would not stop. The session has NOT called it
+      // disconnected and will dial no replacement beside it; the next return
+      // (the tick's retry, the tab coming back) asks it to close again first.
+      // Said plainly in the status, so the page does not read as "connecting".
+      onCloseError: ({ reason, report, attempts }) => {
+        console.error(`[axona-chat] the previous node did not close (${reason}, attempt ${attempts}):`, report?.closeError || report?.error || 'closure not confirmed');
+        if (active) setStatus({ ready: false, peers: 0, ms: 0, reason: 'close-failed' });
+      },
       // The session is ending this node. Synchronous: nothing of the old node
       // may be used after this returns.
       onStopSubscriptions: ({ reason }) => {

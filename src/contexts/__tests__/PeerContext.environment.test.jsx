@@ -36,8 +36,8 @@ const node = () => {
   const order = [];
   const peer = {
     name: `node-${++n}`, peers: () => ['p1'], onLog: () => {},
-    leave: vi.fn(async () => { order.push('leave'); return { handoff: 'none' }; }),
-    closeUrgent: vi.fn(async () => { order.push('closeUrgent'); return { handoff: 'skipped-urgent' }; }),
+    leave: vi.fn(async () => { order.push('leave'); return { handoff: 'none', closed: true }; }),
+    closeUrgent: vi.fn(async () => { order.push('closeUrgent'); return { handoff: 'skipped-urgent', closed: true }; }),
     _transport: { stop: vi.fn(async () => {}) },
   };
   return { peer, order, nodeIdentity: { id: `aa${n}` }, status: { ready: true, peers: 1, ms: 0, reason: 'connected' } };
@@ -69,7 +69,7 @@ describe('environment-gated disconnect in the chat', () => {
     const dials = connect.mock.calls.length;
     client.setPeer.mockClear();
     const seen = []; client.setPeer.mockImplementation((p) => seen.push(p === null ? 'client:null' : 'client:peer'));
-    a.peer.leave.mockImplementation(async () => { seen.push('leave'); return { handoff: 'none' }; });
+    a.peer.leave.mockImplementation(async () => { seen.push('leave'); return { handoff: 'none', closed: true }; });
     fire(window, 'pagehide');
     await advance(0);
     expect(seen.slice(0, 2)).toEqual(['client:null', 'leave']);
@@ -139,6 +139,29 @@ describe('environment-gated disconnect in the chat', () => {
     expect(signal.aborted).toBe(true);
     await advance(300_000);
     expect(calls()).toBe(2);                                   // five minutes on: not one more
+  });
+
+  it('a node whose transport will not stop is not replaced: the page says close-failed, dials nothing, and returns as a new node once the old one closes', async () => {
+    const a = node(), b = node();
+    connect.mockResolvedValueOnce(a).mockResolvedValueOnce(b);
+    let stuck = true;
+    a.peer.leave.mockImplementation(async () => ({ handoff: 'none', closed: !stuck, ...(stuck ? { closeError: 'socket busy' } : {}) }));
+    a.peer.closeUrgent.mockImplementation(async () => ({ handoff: 'skipped-urgent', closed: !stuck, ...(stuck ? { closeError: 'socket busy' } : {}) }));
+    const r = await mount();
+    setVisible('hidden');                                      // a phone: leave at once
+    await advance(0);
+    expect(a.peer.leave).toHaveBeenCalledTimes(1);
+    expect(a.peer.closeUrgent).toHaveBeenCalledTimes(1);       // the session's one urgent close after the leave did not close
+    expect(reason(r)).toBe('close-failed');
+    setVisible('visible');
+    await advance(40_000);                                     // the return, and the tick's own retries
+    expect(connect).toHaveBeenCalledTimes(1);                  // NO second node beside the one that will not stop
+    expect(reason(r)).toBe('close-failed');
+    expect(a.peer.closeUrgent.mock.calls.length).toBeGreaterThan(1);   // each attempt asked it to close again
+    stuck = false;                                             // it can close now
+    await advance(120_000);
+    expect(connect).toHaveBeenCalledTimes(2);                  // exactly one replacement
+    expect(client.setPeer).toHaveBeenLastCalledWith(b.peer);
   });
 
   it('every connect() is given the generation signal, so a page that goes away mid-connect cancels it', async () => {
