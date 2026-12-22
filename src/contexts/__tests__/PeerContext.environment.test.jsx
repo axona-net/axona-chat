@@ -26,7 +26,8 @@ const { connect, client, grace } = vi.hoisted(() => ({
 vi.mock('@axona/protocol/connect.js', () => ({ connect: (...a) => connect(...a) }));
 vi.mock('../NetworkContext.jsx', () => ({ useNetwork: () => ({ bridgeUrl: 'wss://bridge.test' }) }));
 vi.mock('../../services/AxonaChatClient.js', () => ({ default: client }));
-vi.mock('../../services/desktopGrace.js', () => ({ hiddenGraceMs: () => grace.ms }));
+// The REAL std session and monitor run here; only the desktop judgement is steered.
+vi.mock('@axona/protocol/std', async (importOriginal) => ({ ...(await importOriginal()), hiddenGraceMs: () => grace.ms }));
 
 import { PeerProvider, usePeer } from '../PeerContext.jsx';
 

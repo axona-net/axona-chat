@@ -15,7 +15,7 @@
     "test:watch": "vitest"
   },
   "dependencies": {
-    "@axona/protocol": "github:axona-net/axona-protocol#b2d1efc2fa31a8c4f2ded8c006bab6e2870669fa",
+    "@axona/protocol": "github:axona-net/axona-protocol#c8c91ced6c56c014d2c60bd373ebaa3fb7703523",
     "@tiptap/markdown": "^3.28.0",
     "@tiptap/react": "^3.28.0",
     "@tiptap/starter-kit": "^3.28.0",

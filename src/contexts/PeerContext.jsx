@@ -1,8 +1,8 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
 import { connect } from '@axona/protocol/connect.js';
-import { createManagedSession } from '@axona/protocol/session.js';
-import { EnvironmentMonitor, attachBrowser } from '@axona/protocol/runtime/EnvironmentMonitor.js';
-import { hiddenGraceMs } from '../services/desktopGrace.js';
+// The app-facing half of the disconnect system is in the kernel's std library:
+// the environment monitor, the managed session, and the one desktop judgement.
+import { createManagedSession, EnvironmentMonitor, attachBrowser, hiddenGraceMs } from '@axona/protocol/std';
 import { useNetwork } from './NetworkContext.jsx';
 import AxonaChatClient from '../services/AxonaChatClient.js';
 
