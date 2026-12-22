@@ -499,31 +499,64 @@ class AxonaChatClient {
   // repeatedly — payloads carry no timestamps, so the content-addressed msgId
   // is identical on every attempt; a message that DID land is deduped at the
   // root and simply confirms on its echo.
-  async replayPendingSends() {
-    if (!this.peer) return;
-    const pending = useChatStore.getState().pendingSends;
-    for (const [msgId, rec] of Object.entries(pending)) {
+  //
+  // WHICH NODE, AND IS IT ATTACHED (Aster, BLOCK 8190912f). A replay belongs to
+  // the node it started on. It captures that peer, the client's peer
+  // generation and the session's signal ONCE, and re-reads all three after
+  // every await and immediately before every publish. It never reads
+  // `this.peer` again: the watchdog or the environment monitor can replace the
+  // node while createAuthorIdentity() is awaited, and a replay that read
+  // `this.peer` afterwards published on the NEW node, on a topic that node had
+  // not seated. An overtaken replay stops and publishes nothing more.
+  //
+  // And a local sub handle is not attachment. `_seatedTopicIds` says this
+  // client's callback is registered. `peer.isSeated(topic)` says the node is
+  // SERVED on the topic now (it roots it, or its upstream committed the
+  // subscription). The echo that clears a pending send needs both, so a record
+  // is published only when both hold at that moment. Otherwise it stays
+  // pending and is counted `held`; the caller tries again.
+  //
+  // Returns { replayed, held, aborted }.
+  async replayPendingSends({ signal } = {}) {
+    const out = { replayed: 0, held: 0, aborted: false };
+    const peer = this.peer, gen = this._peerGen;
+    if (!peer) return out;
+    const current = () => this.peer === peer && this._peerGen === gen && !signal?.aborted;
+    const stillPending = (msgId) => !!useChatStore.getState().pendingSends[msgId];
+    const hold = (msgId, why) => { out.held++; console.warn(`[axona-chat] replay HELD for ${msgId.slice(0, 10)}… — ${why}`); };
+    for (const [msgId, rec] of Object.entries(useChatStore.getState().pendingSends)) {
+      if (!current()) { out.aborted = true; break; }
+      if (!stillPending(msgId)) continue;                     // confirmed by its echo while this loop ran
       // Replay ONLY onto a topic this session positively seated. whenSeated()
       // resolving is not that guarantee: subscribeTo catches its own sub()
       // rejection, so a topic whose subscription failed still lets the batch
       // resolve. Publishing there reproduces the missed-echo bug through the
       // error path instead of the race — delivered, and marked NOT DELIVERED
       // forever, because nothing is listening for the echo that clears it.
-      // Leaving the record pending is correct: the watchdog rebuilds again,
-      // and content-addressed msgIds make a later replay idempotent
-      // (Aster, CHANGES-REQUIRED 6af3ed6).
-      if (!this._seatedTopicIds.has(rec.topicId)) {
-        console.warn(`[axona-chat] replay HELD for ${msgId.slice(0, 10)}… — its topic is not seated on this session`);
-        continue;
-      }
+      // Leaving the record pending is correct: content-addressed msgIds make
+      // a later replay idempotent (Aster, CHANGES-REQUIRED 6af3ed6).
+      if (!this._seatedTopicIds.has(rec.topicId)) { hold(msgId, 'its topic is not seated on this session'); continue; }
       try {
         const author = await createAuthorIdentity({ persistAs: rec.authorRef });
-        await this.peer.pub(rec.descriptor, rec.payload, { signWith: author });
+        if (!current()) { out.aborted = true; break; }
+        let attached = false;
+        try { attached = typeof peer.isSeated === 'function' && (await peer.isSeated(rec.descriptor)) === true; } catch { attached = false; }
+        // Everything is re-read HERE, after the last await and before the
+        // publish: the node, the generation, the signal, the record, the
+        // local handle, and the node's own answer.
+        if (!current()) { out.aborted = true; break; }
+        if (!stillPending(msgId)) continue;
+        if (!this._seatedTopicIds.has(rec.topicId)) { hold(msgId, 'its topic is no longer seated on this session'); continue; }
+        if (!attached) { hold(msgId, 'this node is not yet attached to its topic'); continue; }
+        await peer.pub(rec.descriptor, rec.payload, { signWith: author });   // the CAPTURED node, never this.peer
+        out.replayed++;
         console.info(`[axona-chat] replayed pending send ${msgId.slice(0, 10)}…`);
       } catch (err) {
+        out.held++;
         console.warn(`[axona-chat] replay failed for ${msgId.slice(0, 10)}…: ${err.message}`);
       }
     }
+    return out;
   }
 
   async forwardMessage(outputTopicDescriptor, originalEnvelope) {

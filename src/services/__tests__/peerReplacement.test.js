@@ -7,7 +7,15 @@
 // session held a map full of dead handles, received no topic traffic, and
 // could never see the echo that confirms a replayed send — the recovery
 // path recovered nothing.
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+
+// createAuthorIdentity is the await inside replay where a node can be replaced.
+// The real one runs; `authorGate.hold` lets a test keep it open.
+const authorGate = vi.hoisted(() => ({ hold: null, calls: 0 }));
+vi.mock('@axona/protocol', async (importOriginal) => {
+  const real = await importOriginal();
+  return { ...real, createAuthorIdentity: async (...a) => { authorGate.calls++; if (authorGate.hold) await authorGate.hold; return real.createAuthorIdentity(...a); } };
+});
 
 const mem = new Map();
 globalThis.localStorage = {
@@ -39,6 +47,11 @@ const makeFakePeer = (name, subDelayMs = 0) => {
     },
     pub: async (descriptor) => { p.pubs.push(descriptor); return 'fake-msgid'; },
     peers: () => [{}],
+    // The node's OWN answer: is it served on this topic now. Apart from the
+    // client's handle on purpose; a test sets it false to hold a replay.
+    attached: true,
+    seatedAsks: [],
+    isSeated: async (descriptor) => { p.seatedAsks.push(descriptor); return typeof p.attached === 'function' ? p.attached(descriptor) : p.attached; },
   };
   return p;
 };
@@ -246,6 +259,139 @@ describe('setPeer — peer replacement re-seats subscriptions', () => {
     const before = peerB.pubs.length;
     await AxonaChatClient.replayPendingSends();
     expect(peerB.pubs.length).toBe(before);
+
+    useChatStore.setState({ pendingSends: {} });
+    AxonaChatClient.setPeer(null);
+  });
+
+  // ── Aster, BLOCK 8190912f: a local handle is not attachment, and a replay belongs to ONE node ──
+
+  it('a seated handle on a node that is NOT attached holds the replay; once the node is attached the same call publishes it', async () => {
+    const peerB = makeFakePeer('B');
+    peerB.attached = false;                                    // the handle exists; the node's upstream has not committed
+    await AxonaChatClient.setPeer(peerB);
+    await new Promise(r => setTimeout(r, 50));
+    expect(AxonaChatClient._seatedTopicIds.has(LOBBY_KEY)).toBe(true);   // the OLD gate would have published here
+    useChatStore.setState({ pendingSends: { 'msg-a': pendingLobby() } });
+
+    const held = await AxonaChatClient.replayPendingSends();
+    expect(peerB.pubs.length).toBe(0);
+    expect(held).toEqual({ replayed: 0, held: 1, aborted: false });
+    expect(peerB.seatedAsks).toEqual([LOBBY]);                 // it asked THIS node, about THIS topic
+    expect(useChatStore.getState().pendingSends['msg-a']).toBeTruthy();   // still pending: nothing was dropped
+
+    peerB.attached = true;                                     // attachment arrives
+    const sent = await AxonaChatClient.replayPendingSends();
+    expect(sent).toEqual({ replayed: 1, held: 0, aborted: false });
+    expect(peerB.pubs).toEqual([LOBBY]);
+
+    useChatStore.setState({ pendingSends: {} });
+    AxonaChatClient.setPeer(null);
+  });
+
+  it('a node that cannot answer isSeated, or whose answer throws, is not attached: held', async () => {
+    const peerB = makeFakePeer('B');
+    await AxonaChatClient.setPeer(peerB);
+    await new Promise(r => setTimeout(r, 50));
+    useChatStore.setState({ pendingSends: { 'msg-n': pendingLobby() } });
+    peerB.isSeated = async () => { throw new Error('manager gone'); };
+    expect(await AxonaChatClient.replayPendingSends()).toEqual({ replayed: 0, held: 1, aborted: false });
+    delete peerB.isSeated;
+    expect(await AxonaChatClient.replayPendingSends()).toEqual({ replayed: 0, held: 1, aborted: false });
+    peerB.isSeated = async () => 'yes';                        // truthy is not true
+    expect(await AxonaChatClient.replayPendingSends()).toEqual({ replayed: 0, held: 1, aborted: false });
+    expect(peerB.pubs.length).toBe(0);
+    useChatStore.setState({ pendingSends: {} });
+    AxonaChatClient.setPeer(null);
+  });
+
+  it('a replay begun on node A never publishes on node B: A is replaced while the author identity is awaited, and B has not seated', async () => {
+    const peerA = makeFakePeer('A');
+    await AxonaChatClient.setPeer(peerA);
+    await new Promise(r => setTimeout(r, 50));
+    useChatStore.setState({ pendingSends: { 'msg-race': pendingLobby() } });
+
+    let release; authorGate.hold = new Promise((r) => { release = r; });
+    const callsBefore = authorGate.calls;
+    const replay = AxonaChatClient.replayPendingSends();       // started on A
+    await new Promise(r => setTimeout(r, 20));
+    expect(authorGate.calls).toBe(callsBefore + 1);            // it IS parked inside createAuthorIdentity
+
+    AxonaChatClient.setPeer(null);                             // A is detached …
+    const peerB = makeFakePeer('B', 10_000);                   // … and B attached, its sub() held open: nothing seated on B
+    AxonaChatClient.setPeer(peerB);
+    await new Promise(r => setTimeout(r, 20));
+    expect(AxonaChatClient._seatedTopicIds.has(LOBBY_KEY)).toBe(false);
+
+    authorGate.hold = null; release();
+    const out = await replay;
+    expect(peerB.pubs.length).toBe(0);                         // BEFORE the fix: one publish here, on a node with no callback
+    expect(peerA.pubs.length).toBe(0);                         // and not on the node that is gone either
+    expect(out).toEqual({ replayed: 0, held: 0, aborted: true });
+    expect(peerB.seatedAsks.length).toBe(0);                   // the overtaken replay asked B nothing
+    expect(useChatStore.getState().pendingSends['msg-race']).toBeTruthy();   // still pending, for B's own replay
+
+    useChatStore.setState({ pendingSends: {} });
+    AxonaChatClient.setPeer(null);
+  });
+
+  it('the SAME node replaced by itself is still a new generation; and an aborted signal stops the replay before its publish', async () => {
+    const peerA = makeFakePeer('A');
+    await AxonaChatClient.setPeer(peerA);
+    await new Promise(r => setTimeout(r, 50));
+    useChatStore.setState({ pendingSends: { 'msg-s': pendingLobby() } });
+
+    const ac = new AbortController();
+    let release; authorGate.hold = new Promise((r) => { release = r; });
+    const replay = AxonaChatClient.replayPendingSends({ signal: ac.signal });
+    await new Promise(r => setTimeout(r, 20));
+    ac.abort();                                                // the session ended this node; the client has not been told yet
+    authorGate.hold = null; release();
+    expect(await replay).toEqual({ replayed: 0, held: 0, aborted: true });
+    expect(peerA.pubs.length).toBe(0);
+
+    const pre = new AbortController(); pre.abort();
+    expect(await AxonaChatClient.replayPendingSends({ signal: pre.signal })).toEqual({ replayed: 0, held: 0, aborted: true });
+    expect(peerA.pubs.length).toBe(0);
+
+    // A → null → A: the same object, fully re-seated, attached. `this.peer === peer`
+    // is true again, so only the generation says the parked replay is stale.
+    authorGate.hold = new Promise((r) => { release = r; });
+    const stale = AxonaChatClient.replayPendingSends();
+    await new Promise(r => setTimeout(r, 20));
+    AxonaChatClient.setPeer(null);
+    await AxonaChatClient.setPeer(peerA);
+    await new Promise(r => setTimeout(r, 50));
+    expect(AxonaChatClient._seatedTopicIds.has(LOBBY_KEY)).toBe(true);
+    authorGate.hold = null; release();
+    expect(await stale).toEqual({ replayed: 0, held: 0, aborted: true });
+    expect(peerA.pubs.length).toBe(0);                         // the new generation's own replay publishes it, not this one
+
+    useChatStore.setState({ pendingSends: {} });
+    AxonaChatClient.setPeer(null);
+  });
+
+  it('a record confirmed by its echo while the replay awaited is not published again, and a topic unseated meanwhile is held', async () => {
+    const peerA = makeFakePeer('A');
+    await AxonaChatClient.setPeer(peerA);
+    await new Promise(r => setTimeout(r, 50));
+    useChatStore.setState({ pendingSends: { 'msg-echo': pendingLobby() } });
+    let release; authorGate.hold = new Promise((r) => { release = r; });
+    const replay = AxonaChatClient.replayPendingSends();
+    await new Promise(r => setTimeout(r, 20));
+    useChatStore.setState({ pendingSends: {} });               // the echo arrived
+    authorGate.hold = null; release();
+    expect(await replay).toEqual({ replayed: 0, held: 0, aborted: false });
+    expect(peerA.pubs.length).toBe(0);
+
+    useChatStore.setState({ pendingSends: { 'msg-gone': pendingLobby() } });
+    authorGate.hold = new Promise((r) => { release = r; });
+    const second = AxonaChatClient.replayPendingSends();
+    await new Promise(r => setTimeout(r, 20));
+    AxonaChatClient._seatedTopicIds.delete(LOBBY_KEY);         // its handle was stopped during the await
+    authorGate.hold = null; release();
+    expect(await second).toEqual({ replayed: 0, held: 1, aborted: false });
+    expect(peerA.pubs.length).toBe(0);
 
     useChatStore.setState({ pendingSends: {} });
     AxonaChatClient.setPeer(null);

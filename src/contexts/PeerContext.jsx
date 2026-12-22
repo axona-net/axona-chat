@@ -26,6 +26,10 @@ const RECOVER_AFTER_MS = 25_000;
 // hot-loop full reconnects.
 const RETRY_INITIAL_MS = 10_000;
 const RETRY_MAX_MS = 60_000;
+// A pending send held because its topic was not attached yet is tried again
+// after this long, doubling to the cap, for as long as the same node lives.
+const REPLAY_RETRY_INITIAL_MS = 2_000;
+const REPLAY_RETRY_MAX_MS = 30_000;
 // ── Environment-gated disconnect (0.125.0; David 2026-12-22) ─────────────────
 // The kernel's managed session owns the peer's life. When the page can no
 // longer serve (hidden, frozen, offline, the machine asleep, the runtime under
@@ -204,15 +208,40 @@ export const PeerProvider = ({ children }) => {
         // CHANGES-REQUIRED 8d37e65). Every new node does this now, not only a
         // watchdog rebuild: a node that left because its tab was hidden strands
         // sends exactly as a wedged one did.
+        //
+        // The client's own handles come first (whenSeated). They are not
+        // attachment: replayPendingSends asks THIS node, per topic, whether it
+        // is attached, and holds what is not. Held records are tried again
+        // with a growing pause for as long as this node lives; the signal ends
+        // the loop when the node is replaced or leaves (Aster, BLOCK 8190912f).
         const meshPeers = p?.peers ? p.peers().length : 0;
         if (meshPeers > 0) {
           try {
             await AxonaChatClient.whenSeated();
-            if (!signal.aborted) await AxonaChatClient.replayPendingSends();
+            if (signal.aborted) return;
+            const first = await AxonaChatClient.replayPendingSends({ signal });
+            if (first.held > 0 && !first.aborted) replayHeld(signal);     // not awaited: the generation is registered now
           } catch (e) { console.warn('[axona-chat] replay after reconnect failed:', e?.message || e); }
         }
       },
     });
+
+    // Records held because their topic was not attached yet: try again when it
+    // may be. One loop per node, ended by that node's signal.
+    const replayHeld = async (signal) => {
+      for (let pause = REPLAY_RETRY_INITIAL_MS; active && !signal.aborted; pause = Math.min(pause * 2, REPLAY_RETRY_MAX_MS)) {
+        await new Promise((wake) => {
+          const t = setTimeout(done, pause);
+          function done() { clearTimeout(t); signal.removeEventListener('abort', done); wake(); }
+          signal.addEventListener('abort', done, { once: true });
+        });
+        if (!active || signal.aborted) return;
+        let out;
+        try { out = await AxonaChatClient.replayPendingSends({ signal }); }
+        catch (e) { console.warn('[axona-chat] held replay failed:', e?.message || e); continue; }
+        if (out.aborted || out.held === 0) return;
+      }
+    };
 
     const init = async ({ resume = false } = {}) => {
       initInFlight = true;

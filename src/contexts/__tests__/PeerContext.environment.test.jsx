@@ -20,7 +20,7 @@ import React from 'react';
 
 const { connect, client, grace } = vi.hoisted(() => ({
   connect: vi.fn(),
-  client: { setPeer: vi.fn(), whenSeated: vi.fn(async () => {}), replayPendingSends: vi.fn(async () => {}) },
+  client: { setPeer: vi.fn(), whenSeated: vi.fn(async () => {}), replayPendingSends: vi.fn(async () => ({ replayed: 0, held: 0, aborted: false })) },
   grace: { ms: 0 },
 }));
 vi.mock('@axona/protocol/connect.js', () => ({ connect: (...a) => connect(...a) }));
@@ -54,6 +54,7 @@ beforeEach(() => {
   // The monitor compares the wall clock with performance.now(): both are faked together.
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date', 'performance'] });
   connect.mockReset(); client.setPeer.mockClear(); client.replayPendingSends.mockClear(); client.whenSeated.mockClear();
+  client.replayPendingSends.mockImplementation(async () => ({ replayed: 0, held: 0, aborted: false }));
   grace.ms = 0; vis = 'visible';
   Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => vis });
   localStorage.setItem('axona-onboarded', '1');
@@ -103,6 +104,41 @@ describe('environment-gated disconnect in the chat', () => {
     expect(b.peer).not.toBe(a.peer);
     expect(client.replayPendingSends.mock.calls.length).toBe(replaysBefore + 1);
     expect(a.peer.leave).toHaveBeenCalledTimes(1);
+  });
+
+  it('a replay that HELD a record is tried again on the same node after 2 s, then 4 s, with that node\'s signal; it stops once nothing is held', async () => {
+    const a = node(); connect.mockResolvedValue(a);
+    const answers = [{ replayed: 0, held: 1, aborted: false }, { replayed: 0, held: 1, aborted: false }, { replayed: 1, held: 0, aborted: false }];
+    client.replayPendingSends.mockImplementation(async () => answers.shift() ?? { replayed: 0, held: 0, aborted: false });
+    await mount();
+    const calls = () => client.replayPendingSends.mock.calls.length;
+    expect(calls()).toBe(1);                                   // at reconnect: one record held, its topic not attached yet
+    const signal = client.replayPendingSends.mock.calls[0][0].signal;
+    expect(signal).toBeInstanceOf(AbortSignal);
+    expect(signal.aborted).toBe(false);
+    await advance(1_900); expect(calls()).toBe(1);
+    await advance(200);   expect(calls()).toBe(2);             // 2 s: tried again, still held
+    expect(client.replayPendingSends.mock.calls[1][0].signal).toBe(signal);
+    await advance(3_700); expect(calls()).toBe(2);
+    await advance(400);   expect(calls()).toBe(3);             // 4 s later: attached, published
+    await advance(120_000);
+    expect(calls()).toBe(3);                                   // nothing held: the loop is over
+    expect(connect).toHaveBeenCalledTimes(1);                  // and none of this rebuilt the node
+  });
+
+  it('a node that leaves takes its held-replay loop with it: no further replay is attempted for it', async () => {
+    const a = node(); connect.mockResolvedValue(a);
+    client.replayPendingSends.mockImplementation(async () => ({ replayed: 0, held: 1, aborted: false }));   // never attaches
+    await mount();
+    const calls = () => client.replayPendingSends.mock.calls.length;
+    await advance(2_100);
+    expect(calls()).toBe(2);                                   // the loop IS running
+    const signal = client.replayPendingSends.mock.calls[0][0].signal;
+    fire(window, 'pagehide');                                  // the node leaves
+    await advance(0);
+    expect(signal.aborted).toBe(true);
+    await advance(300_000);
+    expect(calls()).toBe(2);                                   // five minutes on: not one more
   });
 
   it('every connect() is given the generation signal, so a page that goes away mid-connect cancels it', async () => {
