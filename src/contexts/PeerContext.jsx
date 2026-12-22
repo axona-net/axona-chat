@@ -62,6 +62,24 @@ export const PeerProvider = ({ children }) => {
     let retryDelayMs = RETRY_INITIAL_MS;
     let nextRetryAt = 0;
     let currentPeer = null;      // the live peer the tick health-checks
+    let currentTransport = null; // its transport: the only thing that knows which channels are OPEN
+
+    // HOW MANY PEERS THIS NODE CAN TALK TO, NOW. Open, authenticated mesh
+    // channels, asked of the transport. NOT peer.peers(): that is the routing
+    // table's membership, and a member whose channel has closed stays in the
+    // table (the kernel has no removal path for it unless a sweep is armed,
+    // and nobody arms it). Until 0.124.1 the watchdog read the table. A tab
+    // whose every channel had closed still counted its table members, read as
+    // healthy, and was never rebuilt: David's Chrome tab, 2026-12-22, a node
+    // with no relay channel for three hours under an unchanged id.
+    // A transport that cannot say falls back to the table, as before.
+    const liveLinks = () => {
+      const t = currentTransport;
+      if (t && typeof t.meshBoundCount === 'function') {
+        try { const n = t.meshBoundCount(); if (Number.isFinite(n) && n >= 0) return n; } catch { /* fall through */ }
+      }
+      return currentPeer?.peers ? currentPeer.peers().length : 0;
+    };
     let initInFlight = false;    // init() running (first load or rebuild) — the tick must not start another
 
     // First run only: wait for onboarding to finish so the connection can
@@ -171,6 +189,7 @@ export const PeerProvider = ({ children }) => {
         // recover from, not a reason to stop (0.102.0).
         zeroSince = null;
         currentPeer = result.peer;
+        currentTransport = result.transport ?? null;
 
       } catch (err) {
         console.error('Peer connection failed:', err);
@@ -206,13 +225,14 @@ export const PeerProvider = ({ children }) => {
         if (cleanup) { try { cleanup(); } catch { /* old session may be half-dead */ } }
         cleanup = null;
         currentPeer = null;
+        currentTransport = null;
         await init();                      // rebuilds peer + setPeer → re-seats subs
         // Success means PEERS, not merely a peer object. A rebuild whose
         // connect() threw leaves currentPeer null (init caught it); a rebuild
         // into an empty room leaves a peer with 0 peers. Both are failed
         // attempts that must keep the backoff growing. The tick keeps
         // retrying either way; replay waits for a session that can deliver.
-        const meshPeers = currentPeer?.peers ? currentPeer.peers().length : 0;
+        const meshPeers = currentPeer ? liveLinks() : 0;
         if (meshPeers > 0) {
           retryDelayMs = RETRY_INITIAL_MS; // real recovery re-arms fast retry
           // WAIT for the new session's SUBs to be seated before republishing.
@@ -250,7 +270,7 @@ export const PeerProvider = ({ children }) => {
         return;
       }
 
-      const peersCount = currentPeer.peers ? currentPeer.peers().length : 0;
+      const peersCount = liveLinks();      // open channels, not table members
       setStatus(prev => ({
         ...prev,
         ready: peersCount > 0,
@@ -307,6 +327,7 @@ export const PeerProvider = ({ children }) => {
       active = false;
       if (interval) { clearInterval(interval); interval = null; }
       currentPeer = null;
+      currentTransport = null;
       cleanup = null;
       try { Promise.resolve(p.leave({ drain: false, notify: true })).catch(() => {}); } catch { /* best effort */ }
     };
