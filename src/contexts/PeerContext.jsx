@@ -1,5 +1,8 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
 import { connect } from '@axona/protocol/connect.js';
+import { createManagedSession } from '@axona/protocol/session.js';
+import { EnvironmentMonitor, attachBrowser } from '@axona/protocol/runtime/EnvironmentMonitor.js';
+import { hiddenGraceMs } from '../services/desktopGrace.js';
 import { useNetwork } from './NetworkContext.jsx';
 import AxonaChatClient from '../services/AxonaChatClient.js';
 
@@ -23,6 +26,18 @@ const RECOVER_AFTER_MS = 25_000;
 // hot-loop full reconnects.
 const RETRY_INITIAL_MS = 10_000;
 const RETRY_MAX_MS = 60_000;
+// ── Environment-gated disconnect (0.125.0; David 2026-12-22) ─────────────────
+// The kernel's managed session owns the peer's life. When the page can no
+// longer serve (hidden, frozen, offline, the machine asleep, the runtime under
+// stress) the session ends that node AT ONCE and tells this app; when the page
+// can serve again it builds a NEW node under a new id and tells this app to
+// start its subscriptions. The app never holds a peer the session has ended.
+//   hidden      leave at once on a phone; a desktop browser waits 30 s first
+//   pagehide    leave, 1 s deadline          freeze / offline / sleep: close now
+//   stress      ticks over 1 s late, or a full heap, for 10 s: leave; back after 10 s good
+// The watchdog below is unchanged in purpose: a node that is ALLOWED to serve
+// and has zero peers is wedged, and is rebuilt. It rebuilds through the
+// session, and it never acts while the session is deliberately off the mesh.
 // Captured live 2026-11-01 20:26Z (Chrome on the M4, chat 0.101.0): the tab
 // showed its last message and never moved again, while a Firefox tab beside it
 // on the same mesh stayed live. The watchdog had fired once, the rebuild's
@@ -51,7 +66,6 @@ export const PeerProvider = ({ children }) => {
 
   useEffect(() => {
     let active = true;
-    let cleanup = null;
     let interval = null;
     // Watchdog state — plain locals, not React state: the tick reads and
     // writes them every 5s and nothing renders from them.
@@ -63,6 +77,9 @@ export const PeerProvider = ({ children }) => {
     let nextRetryAt = 0;
     let currentPeer = null;      // the live peer the tick health-checks
     let initInFlight = false;    // init() running (first load or rebuild) — the tick must not start another
+    let lastResult = null;       // what connect() returned for the generation being started
+    let detachEnvironment = null; // set when the environment monitor is attached (after onboarding)
+    let offMesh = null;          // why the session is deliberately off the mesh (null = it is meant to be on)
 
     // First run only: wait for onboarding to finish so the connection can
     // use the location the user just granted (or explicitly skipped).
@@ -88,15 +105,13 @@ export const PeerProvider = ({ children }) => {
       return { lat: 38.0, lng: -77.0 };   // default region (US East)
     };
 
-    const init = async () => {
-      initInFlight = true;
-      setStatus({ ready: false, peers: 0, ms: 0, reason: 'connecting' });
-      try {
-        await waitForOnboarding();
-        const location = storedLocation();
-
-        if (!active) return;
-
+    // ── The session: one generation = one node under one fresh id ───────────
+    const monitor = new EnvironmentMonitor({
+      onDiagnostic: (e) => { if (import.meta.env?.DEV) console.debug('[axona-chat] environment:', e.kind); },
+    });
+    const session = createManagedSession({
+      monitor,
+      connect: async ({ signal }) => {
         // ONE peer for the whole session. Authorship is per-call: every
         // publish/kill passes { signWith } with the active handle's author
         // key (AxonaChatClient.getActiveAuthor), so switching handles must
@@ -105,7 +120,7 @@ export const PeerProvider = ({ children }) => {
         // connect()'s minted default author is never used.
         const connectionOpts = {
           bridge: bridgeUrl,
-          location,
+          location: storedLocation(),
           author: false,
           // Mesh-required semantics restored on kernel 4.61.2: the gate now
           // waits for a live WebRTC bind within this same 8s deadline instead
@@ -115,22 +130,43 @@ export const PeerProvider = ({ children }) => {
           // the void.
           ready: { minPeers: 1, timeoutMs: 8000 }
         };
-
-        const result = await connect(connectionOpts);
-
-        if (!active) {
-          if (result.disconnect) result.disconnect();
-          return;
-        }
-
-        setPeer(result.peer);
+        const result = await connect({ ...connectionOpts, signal });
+        lastResult = result;
+        return result.peer;
+      },
+      // A return the SESSION started (the tab came back, the network came back)
+      // whose connect() threw. Nobody awaited it, so it is reported here; the
+      // tick sees "allowed to serve, no node" and retries on its backoff.
+      onConnectError: (err) => {
+        console.error('Peer reconnection failed:', err);
+        if (active) setStatus({ ready: false, peers: 0, ms: 0, reason: err?.message || 'connection-failed' });
+      },
+      // The session is ending this node. Synchronous: nothing of the old node
+      // may be used after this returns.
+      onStopSubscriptions: ({ reason }) => {
+        offMesh = reason;
+        currentPeer = null;
+        zeroSince = null;
+        AxonaChatClient.setPeer(null);
+        if (!active) return;
+        setPeer(null);
+        setStatus({ ready: false, peers: 0, ms: 0, reason: `off-mesh: ${reason}` });
+      },
+      // A new node is up. setPeer() → reconcileSubscriptions() re-seats every
+      // topic; then anything a dead node stranded is published again
+      // (idempotent: same payload bytes → same content-addressed msgId).
+      onStartSubscriptions: async ({ peer: p, nodeId, signal }) => {
+        const result = lastResult;
+        offMesh = null;
+        if (!active || signal.aborted) return;
+        setPeer(p);
         {
           let id = null;
-          try { id = result.nodeIdentity?.id ?? result.peer?._nodeIdHex?.() ?? null; } catch { id = null; }
+          try { id = result?.nodeIdentity?.id ?? nodeId ?? p?._nodeIdHex?.() ?? null; } catch { id = null; }
           setNode((n) => ({ id: typeof id === 'string' ? id.toLowerCase() : null, builtAt: Date.now(), builds: n.builds + 1 }));
         }
-        AxonaChatClient.setPeer(result.peer);
-        setStatus(result.status || { ready: true, peers: 1, ms: 0, reason: 'connected' });
+        AxonaChatClient.setPeer(p);
+        setStatus(result?.status || { ready: true, peers: 1, ms: 0, reason: 'connected' });
 
         // Attribute mesh dial failures. Firefox prints "WebRTC: ICE failed,
         // your TURN server appears to be broken" once per peer connection
@@ -140,7 +176,7 @@ export const PeerProvider = ({ children }) => {
         // is attributable.
         for (const lvl of ['debug', 'info', 'warn']) {
           try {
-            result.peer.onLog(lvl, (evt, data) => {
+            p.onLog(lvl, (evt, data) => {
               if (evt === 'pc-state' && data) {
                 if (data.pc === 'failed') {
                   console.debug(
@@ -155,22 +191,44 @@ export const PeerProvider = ({ children }) => {
             });
           } catch { /* level not supported — ignore */ }
         }
-        cleanup = () => {
-          AxonaChatClient.setPeer(null);
-          if (result.disconnect) result.disconnect();
-        };
 
-        // Fresh connection: reset the zero-peer stopwatch, but NOT
-        // everConnected — that flag means "this SESSION was ever connected",
-        // and it must survive rebuilds. Resetting it here was the retry
-        // killer Aster found (CHANGES-REQUIRED f0a9f88). At that time
-        // connect() resolved {ready:false, peers:0} on its timeout; since
-        // kernel 4.61.2 it REJECTS instead (MESH_UNREACHABLE), so on a failed
-        // rebuild this line is never reached, init's catch below runs, and
-        // currentPeer stays null. The tick treats that as a condition to
-        // recover from, not a reason to stop (0.102.0).
+        // Fresh node: reset the zero-peer stopwatch, but NOT everConnected —
+        // that flag means "this SESSION was ever connected", and it must
+        // survive rebuilds (Aster, CHANGES-REQUIRED f0a9f88).
         zeroSince = null;
-        currentPeer = result.peer;
+        currentPeer = p;
+
+        // WAIT for this node's SUBs to be seated before republishing. A replay
+        // that goes out first has nobody registered to hear its echo, and on a
+        // live-tail subscription that echo never comes again (Aster,
+        // CHANGES-REQUIRED 8d37e65). Every new node does this now, not only a
+        // watchdog rebuild: a node that left because its tab was hidden strands
+        // sends exactly as a wedged one did.
+        const meshPeers = p?.peers ? p.peers().length : 0;
+        if (meshPeers > 0) {
+          try {
+            await AxonaChatClient.whenSeated();
+            if (!signal.aborted) await AxonaChatClient.replayPendingSends();
+          } catch (e) { console.warn('[axona-chat] replay after reconnect failed:', e?.message || e); }
+        }
+      },
+    });
+
+    const init = async ({ resume = false } = {}) => {
+      initInFlight = true;
+      setStatus({ ready: false, peers: 0, ms: 0, reason: 'connecting' });
+      try {
+        await waitForOnboarding();
+
+        if (!active) return;
+
+        // The environment is watched from here on, and only from here on: a
+        // first-run page still in onboarding has no node to end and none to
+        // bring back. Attached once; a rebuild does not attach again.
+        if (!detachEnvironment) detachEnvironment = attachBrowser(monitor, window, document, { hiddenGraceMs: hiddenGraceMs(window) });
+        // start() is idempotent: with a live generation it does nothing. A
+        // connect that throws rejects here and the catch below reports it.
+        if (resume) await session.resume(); else await session.start();
 
       } catch (err) {
         console.error('Peer connection failed:', err);
@@ -203,26 +261,20 @@ export const PeerProvider = ({ children }) => {
       console.warn(`[axona-chat] session recovery: ${why} — rebuilding connection`);
       setStatus(prev => ({ ...prev, ready: false, reason: 'recovering' }));
       try {
-        if (cleanup) { try { cleanup(); } catch { /* old session may be half-dead */ } }
-        cleanup = null;
+        // End whatever node the session holds, with no hand-off: it has no
+        // peers to hand anything to. Then build a new one. suspend() is a
+        // no-op when there is no node; resume() rejects if connect() throws,
+        // which init() below catches and reports.
+        try { await session.suspend('watchdog', { urgent: true }); } catch { /* old node may be half-dead */ }
         currentPeer = null;
-        await init();                      // rebuilds peer + setPeer → re-seats subs
+        await init({ resume: true });
         // Success means PEERS, not merely a peer object. A rebuild whose
         // connect() threw leaves currentPeer null (init caught it); a rebuild
         // into an empty room leaves a peer with 0 peers. Both are failed
-        // attempts that must keep the backoff growing. The tick keeps
-        // retrying either way; replay waits for a session that can deliver.
+        // attempts that must keep the backoff growing. Seating and replay run
+        // in onStartSubscriptions, for every new node.
         const meshPeers = currentPeer?.peers ? currentPeer.peers().length : 0;
-        if (meshPeers > 0) {
-          retryDelayMs = RETRY_INITIAL_MS; // real recovery re-arms fast retry
-          // WAIT for the new session's SUBs to be seated before republishing.
-          // A replay that goes out first has nobody registered to hear its
-          // echo, and on a live-tail subscription that echo never comes again:
-          // the message would be delivered and stay marked NOT DELIVERED
-          // forever (Aster, CHANGES-REQUIRED 8d37e65).
-          await AxonaChatClient.whenSeated();
-          await AxonaChatClient.replayPendingSends();
-        }
+        if (meshPeers > 0) retryDelayMs = RETRY_INITIAL_MS; // real recovery re-arms fast retry
       } finally {
         recovering = false;
       }
@@ -238,6 +290,10 @@ export const PeerProvider = ({ children }) => {
       const gap = now - lastTickAt;
       lastTickAt = now;
       if (recovering || initInFlight) return;
+      // Deliberately off the mesh (hidden, frozen, offline, asleep, stressed):
+      // nothing is wedged, and the session returns by itself when the page can
+      // serve. Rebuilding here would put back the node the session just ended.
+      if (!monitor.serving) return;
 
       if (!currentPeer) {
         // No session at all: first connect threw, or a rebuild threw. Before
@@ -288,30 +344,12 @@ export const PeerProvider = ({ children }) => {
     document.addEventListener('resume', onVisible);
     window.addEventListener('online', onVisible);
 
-    // 6a (Closer-Born v0.6; David 2026-11-03 "go ahead with 6a"): a closing
-    // tab hands off what it holds. Every node may hold a root or a backup, and
-    // peer.leave() hands both to the next closest node. BEST EFFORT: the
-    // handoff awaits lookups, and a page being torn down may never run them;
-    // Chrome also freezes hidden tabs. A page entering the back-forward cache
-    // (persisted) may come back, so it keeps its session.
-    const onPageHide = (e) => {
-      if (e && e.persisted) return;
-      const p = currentPeer;
-      if (!p || typeof p.leave !== 'function') return;
-      // CB6A-CHAT-1 (Orion 12a4f349): timeoutMs 0 shrank leave()'s notify pause
-      // before transport.stop() to nothing; the kernel default keeps it.
-      // CB6A-CHAT-2 (Orion a7e17f28): the watchdog must not rebuild a session
-      // the page is ending. currentPeer = null alone woke its no-session branch
-      // (0.102.0), which disconnected the leaving peer mid-handoff and dialled a
-      // new one. Disarm the watchdog and drop the unmount teardown first.
-      active = false;
-      if (interval) { clearInterval(interval); interval = null; }
-      currentPeer = null;
-      cleanup = null;
-      try { Promise.resolve(p.leave({ drain: false, notify: true })).catch(() => {}); } catch { /* best effort */ }
-    };
-    window.addEventListener('pagehide', onPageHide);
-
+    // A closing or hidden page hands off what it holds: the session does it.
+    // pagehide is an orderly leave with a 1 s deadline (bodies first, then the
+    // step-down, then the announcement); a page that comes back from the
+    // back-forward cache returns as a new node on pageshow. The app's own
+    // pagehide handler (0.103.0 to 0.124.0) is gone: two owners of one leave
+    // was the CB6A-CHAT-2 defect waiting to happen again.
     init();
 
     return () => {
@@ -320,8 +358,11 @@ export const PeerProvider = ({ children }) => {
       document.removeEventListener('visibilitychange', onVisible);
       document.removeEventListener('resume', onVisible);
       window.removeEventListener('online', onVisible);
-      window.removeEventListener('pagehide', onPageHide);
-      if (cleanup) cleanup();
+      try { detachEnvironment?.(); } catch { /* */ }
+      AxonaChatClient.setPeer(null);
+      // close(): an orderly leave with the session's deadline, then nothing
+      // more. A connect still in flight is cancelled and never adopted.
+      Promise.resolve(session.close()).catch(() => {});
     };
   }, [bridgeUrl]); // Reconnect ONLY on bridge change — never on handle switch
 
