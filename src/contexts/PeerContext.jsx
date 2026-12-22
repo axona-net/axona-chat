@@ -80,6 +80,20 @@ export const PeerProvider = ({ children }) => {
     let retryDelayMs = RETRY_INITIAL_MS;
     let nextRetryAt = 0;
     let currentPeer = null;      // the live peer the tick health-checks
+
+    // HOW MANY PEERS THIS NODE CAN TALK TO, NOW: open, authenticated mesh
+    // channels, asked of the transport connect() returned. NOT peer.peers():
+    // that is the routing table's membership, and a member whose channel has
+    // closed stays in the table. A tab whose every channel had closed read as
+    // healthy and was never rebuilt (David's Chrome tab, 2026-12-22). A
+    // transport that cannot say falls back to the table.
+    const liveLinks = () => {
+      const t = currentPeer ? lastResult?.transport : null;
+      if (t && typeof t.meshBoundCount === 'function') {
+        try { const n = t.meshBoundCount(); if (Number.isFinite(n) && n >= 0) return n; } catch { /* fall through */ }
+      }
+      return currentPeer?.peers ? currentPeer.peers().length : 0;
+    };
     let initInFlight = false;    // init() running (first load or rebuild) — the tick must not start another
     let lastResult = null;       // what connect() returned for the generation being started
     let detachEnvironment = null; // set when the environment monitor is attached (after onboarding)
@@ -209,6 +223,11 @@ export const PeerProvider = ({ children }) => {
         // survive rebuilds (Aster, CHANGES-REQUIRED f0a9f88).
         zeroSince = null;
         currentPeer = p;
+        // connect() is mesh-required: it resolved with a live link, so this
+        // node HAS been connected. Set only by a positive tick before, a node
+        // that lost its only link in its first 5 s never recovered (Aster
+        // ea132117).
+        everConnected = true;
 
         // WAIT for this node's SUBs to be seated before republishing. A replay
         // that goes out first has nobody registered to hear its echo, and on a
@@ -222,15 +241,18 @@ export const PeerProvider = ({ children }) => {
         // is attached, and holds what is not. Held records are tried again
         // with a growing pause for as long as this node lives; the signal ends
         // the loop when the node is replaced or leaves (Aster, BLOCK 8190912f).
-        const meshPeers = p?.peers ? p.peers().length : 0;
-        if (meshPeers > 0) {
-          try {
-            await AxonaChatClient.whenSeated();
-            if (signal.aborted) return;
-            const first = await AxonaChatClient.replayPendingSends({ signal });
-            if (first.held > 0 && !first.aborted) replayHeld(signal);     // not awaited: the generation is registered now
-          } catch (e) { console.warn('[axona-chat] replay after reconnect failed:', e?.message || e); }
-        }
+        // Replay is ASSESSED for every node, whatever its table holds at this
+        // instant (Aster 6405114c). A count of table members taken here was 0
+        // for a node whose table filled a moment later, and that node never
+        // replayed at all. The per-topic tests inside replayPendingSends are
+        // the gate: a record goes out only on a topic this node is attached
+        // to, and what is held is tried again for as long as the node lives.
+        try {
+          await AxonaChatClient.whenSeated();
+          if (signal.aborted) return;
+          const first = await AxonaChatClient.replayPendingSends({ signal });
+          if (first.held > 0 && !first.aborted) replayHeld(signal);     // not awaited: the generation is registered now
+        } catch (e) { console.warn('[axona-chat] replay after reconnect failed:', e?.message || e); }
       },
     });
 
@@ -295,22 +317,31 @@ export const PeerProvider = ({ children }) => {
       recovering = true;
       nextRetryAt = now + retryDelayMs;
       retryDelayMs = Math.min(retryDelayMs * 2, RETRY_MAX_MS);
-      console.warn(`[axona-chat] session recovery: ${why} — rebuilding connection`);
-      setStatus(prev => ({ ...prev, ready: false, reason: 'recovering' }));
       try {
+        // Read the links ONCE MORE before anything is torn down. The transport
+        // re-dials by itself; a link that came back since the tick decided is
+        // a node worth keeping (Aster ea132117).
+        if (currentPeer && liveLinks() > 0) {
+          zeroSince = null;
+          nextRetryAt = 0; retryDelayMs = RETRY_INITIAL_MS;   // nothing was attempted: no backoff is owed
+          return;
+        }
+        console.warn(`[axona-chat] session recovery: ${why} — rebuilding connection`);
+        setStatus(prev => ({ ...prev, ready: false, reason: 'recovering' }));
         // End whatever node the session holds, with no hand-off: it has no
         // peers to hand anything to. Then build a new one. suspend() is a
         // no-op when there is no node; resume() rejects if connect() throws,
         // which init() below catches and reports.
         try { await session.suspend('watchdog', { urgent: true }); } catch { /* old node may be half-dead */ }
         currentPeer = null;
+        if (!active) return;                                  // the page ended while the old node closed
         await init({ resume: true });
         // Success means PEERS, not merely a peer object. A rebuild whose
         // connect() threw leaves currentPeer null (init caught it); a rebuild
         // into an empty room leaves a peer with 0 peers. Both are failed
         // attempts that must keep the backoff growing. Seating and replay run
         // in onStartSubscriptions, for every new node.
-        const meshPeers = currentPeer?.peers ? currentPeer.peers().length : 0;
+        const meshPeers = currentPeer ? liveLinks() : 0;
         if (meshPeers > 0) retryDelayMs = RETRY_INITIAL_MS; // real recovery re-arms fast retry
       } finally {
         recovering = false;
@@ -343,7 +374,7 @@ export const PeerProvider = ({ children }) => {
         return;
       }
 
-      const peersCount = currentPeer.peers ? currentPeer.peers().length : 0;
+      const peersCount = liveLinks();      // open channels, not table members
       setStatus(prev => ({
         ...prev,
         ready: peersCount > 0,
