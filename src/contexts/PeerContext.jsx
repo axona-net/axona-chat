@@ -173,9 +173,12 @@ export const PeerProvider = ({ children }) => {
             });
           } catch { /* level not supported — ignore */ }
         }
+        // Returns the teardown's PROMISE. recover() waits on it before it
+        // dials a replacement (0.124.1; Aster ea132117). Until then the
+        // promise was dropped and the next connect started beside it.
         cleanup = () => {
           AxonaChatClient.setPeer(null);
-          if (result.disconnect) result.disconnect();
+          return result.disconnect ? result.disconnect() : undefined;
         };
 
         // Fresh connection: reset the zero-peer stopwatch, but NOT
@@ -190,6 +193,12 @@ export const PeerProvider = ({ children }) => {
         zeroSince = null;
         currentPeer = result.peer;
         currentTransport = result.transport ?? null;
+        // connect() is mesh-required: it resolves only with a live link. So a
+        // node that connected HAS been connected, from this line. Until
+        // 0.124.1 the flag was set only by a tick that read a positive count;
+        // a node that lost its only link before the first tick (5 s) was
+        // "still bootstrapping" for ever and never recovered (Aster ea132117).
+        everConnected = true;
 
       } catch (err) {
         console.error('Peer connection failed:', err);
@@ -219,13 +228,34 @@ export const PeerProvider = ({ children }) => {
       recovering = true;
       nextRetryAt = now + retryDelayMs;
       retryDelayMs = Math.min(retryDelayMs * 2, RETRY_MAX_MS);
-      console.warn(`[axona-chat] session recovery: ${why} — rebuilding connection`);
-      setStatus(prev => ({ ...prev, ready: false, reason: 'recovering' }));
       try {
-        if (cleanup) { try { cleanup(); } catch { /* old session may be half-dead */ } }
+        // Read the links ONCE MORE, here, before anything is torn down. The
+        // transport re-dials by itself; a link that came back since the tick
+        // decided is a node worth keeping (Aster ea132117).
+        if (currentPeer && liveLinks() > 0) {
+          zeroSince = null;
+          nextRetryAt = 0; retryDelayMs = RETRY_INITIAL_MS;   // nothing was attempted: no backoff is owed
+          return;
+        }
+        console.warn(`[axona-chat] session recovery: ${why} — rebuilding connection`);
+        setStatus(prev => ({ ...prev, ready: false, reason: 'recovering' }));
+        // ONE NODE AT A TIME. The old node's teardown is awaited before the
+        // replacement is dialled. This WAITS for disconnect(); it does not
+        // prove closure: on kernel 4.175 disconnect() is best-effort and
+        // resolves whether or not the transport stopped. A teardown that
+        // rejects is logged and the rebuild goes on; one that never settles
+        // holds the rebuild, and the status says why.
+        const teardown = cleanup;
         cleanup = null;
         currentPeer = null;
         currentTransport = null;
+        if (teardown) {
+          setStatus(prev => ({ ...prev, ready: false, reason: 'closing-previous' }));
+          try { await teardown(); }
+          catch (e) { console.warn('[axona-chat] the previous node\'s teardown failed; rebuilding anyway:', e?.message || e); }
+          if (!active) return;                                // the page ended while we waited
+          setStatus(prev => ({ ...prev, ready: false, reason: 'recovering' }));
+        }
         await init();                      // rebuilds peer + setPeer → re-seats subs
         // Success means PEERS, not merely a peer object. A rebuild whose
         // connect() threw leaves currentPeer null (init caught it); a rebuild
@@ -342,7 +372,7 @@ export const PeerProvider = ({ children }) => {
       document.removeEventListener('resume', onVisible);
       window.removeEventListener('online', onVisible);
       window.removeEventListener('pagehide', onPageHide);
-      if (cleanup) cleanup();
+      if (cleanup) { try { Promise.resolve(cleanup()).catch(() => {}); } catch { /* ending */ } }
     };
   }, [bridgeUrl]); // Reconnect ONLY on bridge change — never on handle switch
 

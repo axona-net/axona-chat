@@ -115,6 +115,93 @@ describe('the watchdog counts open channels', () => {
     }
   });
 
+  // ── Aster ea132117: armed at connect; one node at a time ──
+
+  it('a node that loses its ONLY link before the first tick is still recovered (it was connected the moment connect() resolved)', async () => {
+    const a = makeSession('A', { table: 12, links: 1 });
+    const b = makeSession('B', { table: 3, links: 3 });
+    connect.mockResolvedValueOnce(a).mockResolvedValueOnce(b);
+    const r = await mount();
+    await advance(1000);                                     // one second in, before any tick
+    a.state.links = 0;
+    await advance(TICK_MS);
+    expect(shown(r)).toBe('seeking-peers|0|false');
+    await advance(RECOVER_AFTER_MS + 2 * TICK_MS);
+    expect(connect).toHaveBeenCalledTimes(2);                // BEFORE: one connect, seeking-peers, ten minutes later still
+    expect(client.setPeer).toHaveBeenLastCalledWith(b.peer);
+  });
+
+  it('the replacement is NOT dialled while the old node\'s teardown is pending; it is dialled once, after the teardown settles', async () => {
+    const a = makeSession('A', { table: 5, links: 5 });
+    const b = makeSession('B', { table: 5, links: 5 });
+    let release; a.disconnect.mockImplementation(() => new Promise((res) => { release = res; }));
+    connect.mockResolvedValueOnce(a).mockResolvedValueOnce(b);
+    const r = await mount();
+    await advance(TICK_MS);
+    a.state.links = 0;
+    await advance(RECOVER_AFTER_MS + 2 * TICK_MS);
+    expect(a.disconnect).toHaveBeenCalledTimes(1);           // the teardown has begun …
+    expect(connect).toHaveBeenCalledTimes(1);                // … and NOTHING is dialled beside it (BEFORE: two connects here)
+    expect(shown(r).split('|')[0]).toBe('closing-previous');
+    await advance(5 * 60_000);                               // five minutes blocked: still one
+    expect(connect).toHaveBeenCalledTimes(1);
+    expect(a.disconnect).toHaveBeenCalledTimes(1);           // and the teardown was not started twice
+    release();
+    await advance(0);
+    expect(connect).toHaveBeenCalledTimes(2);                // exactly one replacement
+    expect(client.setPeer).toHaveBeenLastCalledWith(b.peer);
+    await advance(TICK_MS);
+    expect(shown(r)).toBe('connected|5|true');
+  });
+
+  it('a teardown that REJECTS does not strand the page: it is waited for, then the replacement is dialled', async () => {
+    const a = makeSession('A', { table: 5, links: 5 });
+    const b = makeSession('B', { table: 5, links: 5 });
+    const order = [];
+    a.disconnect.mockImplementation(async () => { order.push('teardown-start'); await new Promise((res) => setTimeout(res, 3000)); order.push('teardown-rejects'); throw new Error('socket gone'); });
+    connect.mockResolvedValueOnce(a).mockImplementationOnce(async () => { order.push('connect-2'); return b; });
+    await mount();
+    await advance(TICK_MS);
+    a.state.links = 0;
+    await advance(RECOVER_AFTER_MS + 2 * TICK_MS + 4000);
+    expect(order).toEqual(['teardown-start', 'teardown-rejects', 'connect-2']);
+  });
+
+  it('a link that comes back just before the teardown keeps the node: nothing is torn down and nothing is dialled', async () => {
+    const a = makeSession('A', { table: 5, links: 5 });
+    connect.mockResolvedValue(a);
+    await mount();
+    await advance(TICK_MS);
+    a.state.links = 0;
+    // Every tick reads 0 and, past the threshold, decides to recover. The
+    // transport's own re-dial lands before the teardown: the SECOND read in
+    // the same instant, the one inside recover(), is 2.
+    let last = -1, rechecks = 0;
+    a.transport.meshBoundCount.mockImplementation(() => { const now = Date.now(); const again = now === last; last = now; if (again) rechecks++; return again ? 2 : 0; });
+    await advance(RECOVER_AFTER_MS + 4 * TICK_MS);
+    expect(rechecks).toBeGreaterThanOrEqual(1);              // recover() WAS entered, and it read the links again
+    expect(a.disconnect).not.toHaveBeenCalled();             // BEFORE the recheck: torn down here
+    expect(connect).toHaveBeenCalledTimes(1);
+    await advance(10 * 60_000);
+    expect(a.disconnect).not.toHaveBeenCalled();             // and it stays kept, with no backoff built up
+    expect(connect).toHaveBeenCalledTimes(1);
+  });
+
+  it('a page that ends while the old teardown is pending dials nothing when the teardown finally settles', async () => {
+    const a = makeSession('A', { table: 5, links: 5 });
+    let release; a.disconnect.mockImplementation(() => new Promise((res) => { release = res; }));
+    connect.mockResolvedValue(a);
+    await mount();
+    await advance(TICK_MS);
+    a.state.links = 0;
+    await advance(RECOVER_AFTER_MS + 2 * TICK_MS);
+    expect(a.disconnect).toHaveBeenCalledTimes(1);
+    cleanup();                                               // unmount
+    release();
+    await advance(60_000);
+    expect(connect).toHaveBeenCalledTimes(1);
+  });
+
   it('a rebuild into a node with a table and NO open channel is a failed attempt: the backoff keeps growing and it tries again', async () => {
     const a = makeSession('A', { table: 5, links: 5 });
     const dead = makeSession('D', { table: 5, links: 0 });   // connect() resolved, yet nothing is open
