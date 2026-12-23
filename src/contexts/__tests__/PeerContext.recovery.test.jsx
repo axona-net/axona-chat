@@ -40,6 +40,10 @@ const RETRY_INITIAL_MS = 10_000;
 const meshUnreachable = () => {
   const e = new Error('connect: no live WebRTC peers after 8000ms — reached the bridge but formed no peer mesh');
   e.code = 'MESH_UNREACHABLE';
+  // What the real connect() puts on this error (kernel 16fbb62): the node was
+  // built, and it was closed. A rejection that does not say so is UNKNOWN
+  // closure, and the session holds the slot instead of retrying.
+  e.allocated = true; e.closed = true;
   return e;
 };
 
