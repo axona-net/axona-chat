@@ -191,6 +191,7 @@ export const PeerProvider = ({ children }) => {
           try { id = result?.nodeIdentity?.id ?? nodeId ?? p?._nodeIdHex?.() ?? null; } catch { id = null; }
           setNode((n) => ({ id: typeof id === 'string' ? id.toLowerCase() : null, builtAt: Date.now(), builds: n.builds + 1 }));
         }
+        AxonaChatClient.setLiveLinks(liveLinks);   // send confirmation asks for open channels, as the watchdog does
         AxonaChatClient.setPeer(p);
         setStatus(result?.status || { ready: true, peers: 1, ms: 0, reason: 'connected' });
 

@@ -81,7 +81,7 @@ describe('setPeer — peer replacement re-seats subscriptions', () => {
     const peerA = makeFakePeer('A');
     AxonaChatClient.setPeer(peerA);
     await new Promise(r => setTimeout(r, 50));   // reconcile is fire-and-forget
-    // lobby + ticker + presence at minimum
+    // lobby + its metrics topic + ticker at minimum (presence was removed in 0.127.0)
     expect(peerA.subCalls.length).toBeGreaterThanOrEqual(3);
     expect(AxonaChatClient.activeSubscriptions.size).toBeGreaterThanOrEqual(3);
     AxonaChatClient.setPeer(null);
@@ -125,7 +125,9 @@ describe('setPeer — peer replacement re-seats subscriptions', () => {
     const peerB = makeFakePeer('B');
     AxonaChatClient.setPeer(peerA);
     await new Promise(r => setTimeout(r, 20));   // A's subs are in flight, unresolved
-    expect(peerA.subCalls.length).toBeGreaterThanOrEqual(3);
+    // lobby and the ticker. (Three until 0.127.0 removed the presence topic; a
+    // channel's metrics topic is subscribed only after the channel's own sub resolves.)
+    expect(peerA.subCalls.length).toBeGreaterThanOrEqual(2);
     expect(AxonaChatClient.activeSubscriptions.size).toBe(0);  // none resolved yet
 
     AxonaChatClient.setPeer(null);

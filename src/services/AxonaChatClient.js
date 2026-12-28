@@ -19,8 +19,14 @@ class AxonaChatClient {
   constructor() {
     this.peer = null;
     this.activeSubscriptions = new Map(); // topicId -> sub handle
-    this.presenceInterval = null;
-    this.heartbeatTopic = { region: 'eagle', name: 'axona-presence-heartbeats' };
+    // NO PRESENCE (David 2026-12-28): "There should not be a "who's here" list in
+    // chat. No one else should know if you are subscribing to a topic." Through
+    // 0.126.0 every client published a signed heartbeat (handle, human/agent)
+    // to one network-wide topic every 30 seconds and subscribed to everyone
+    // else's. Both are gone. Nothing here announces this client.
+    this._endedTopicIds = new Set();       // hex ids the NETWORK ended; not re-subscribed until the user asks
+    this._tickerResubAt = 0;               // last silent re-subscribe of the background ticker
+    this._liveLinks = null;                // () => open mesh channels, handed over by PeerContext
     this.tickerTopic = { region: 'eagle', name: 'advertised-topics' };
     this._authorClassInflight = new Set(); // signers with a getAuthorClass pull in flight
     this._declaredKey = null;              // `${authorId}:${class}` last published, to avoid re-declaring
@@ -82,14 +88,25 @@ class AxonaChatClient {
       // meant "everything seated" — replay asks the set, per topic.
       this._seated = this.reconcileSubscriptions()
         .catch((e) => { console.error('Subscription re-seating failed:', e); });
-      this.startPresenceHeartbeat();
     } else {
       this._seated = Promise.resolve();
       this._seatedTopicIds.clear();
       this._topicKeyByHex.clear();
-      this.stopPresenceHeartbeat();
     }
     return this._seated;
+  }
+
+  // HOW MANY PEERS THIS NODE CAN TALK TO, NOW. PeerContext owns the transport
+  // and hands its counter over; peer.peers() is the routing table, where a
+  // member whose channel has closed stays listed, so a tab with every channel
+  // closed confirmed its own echo as delivered. The table is the fallback only
+  // when no counter was given (tests, an older transport).
+  setLiveLinks(fn) { this._liveLinks = typeof fn === 'function' ? fn : null; }
+  _meshLinks() {
+    if (this._liveLinks) {
+      try { const n = this._liveLinks(); if (Number.isFinite(n) && n >= 0) return n; } catch { /* fall through */ }
+    }
+    return this.peer?.peers ? this.peer.peers().length : 0;
   }
 
   // Await the current peer's subscription re-seating. Callers that publish
@@ -198,10 +215,10 @@ class AxonaChatClient {
     expectedIds.add(tickerId);
     idToTopic.set(tickerId, this.tickerTopic);
 
-    // Add presence heartbeat topic
-    const presenceId = await this.getTopicHexId(this.heartbeatTopic);
-    expectedIds.add(presenceId);
-    idToTopic.set(presenceId, this.heartbeatTopic);
+    // A topic the network ended and the user has since removed: forget it.
+    for (const id of [...this._endedTopicIds]) {
+      if (!expectedIds.has(id)) this._endedTopicIds.delete(id);
+    }
 
     // Unsubscribe from removed topics
     for (const [id, sub] of this.activeSubscriptions.entries()) {
@@ -228,7 +245,8 @@ class AxonaChatClient {
     // "seated" while every SUB was still in flight.
     const seating = [];
     for (const id of expectedIds) {
-      if (!this.activeSubscriptions.has(id)) {
+      // ENDED BY THE NETWORK: only the user's Resubscribe starts it again.
+      if (!this.activeSubscriptions.has(id) && !this._endedTopicIds.has(id)) {
         const topic = idToTopic.get(id);
         seating.push(this.subscribeTo(id, topic));
       }
@@ -246,10 +264,14 @@ class AxonaChatClient {
 
     try {
       const isTicker = descriptor.name === this.tickerTopic.name;
-      const isPresence = descriptor.name === this.heartbeatTopic.name;
       const seatedAt = Date.now();   // this session's subscribe to this topic; an envelope written before it is history
 
       const sub = await peer.sub(descriptor, (envelope) => {
+        // THE NETWORK ENDED THIS TOPIC. The kernel delivers one
+        // { terminated: true } row and stops the subscription. It is not a
+        // message: through 0.126.0 it was stored as an empty one and the
+        // channel then heard nothing until a reload.
+        if (envelope && envelope.terminated === true) { this._onTopicEnded(topicId, descriptor, gen, envelope); return; }
         // LAST ARRIVAL (0.116.0): a LIVE delivery on a channel, a message or a
         // retraction, is this channel being heard. History replayed after a
         // subscribe is not (Vega ee67400d): it would stamp NOW on a channel
@@ -257,15 +279,14 @@ class AxonaChatClient {
         // return. The two shared topics are not channels.
         // ONLY THE LIVE SESSION STAMPS (Aster 8aff1137): a callback still firing
         // from a replaced session must not refresh the new session's display.
-        if (!isTicker && !isPresence && gen === this._peerGen && isLiveArrival(envelope?.ts, seatedAt)) useChatStore.getState().noteArrival(getTopicId(descriptor));
+        if (!isTicker && gen === this._peerGen && isLiveArrival(envelope?.ts, seatedAt)) useChatStore.getState().noteArrival(getTopicId(descriptor));
         // Send confirmation: our own envelope arriving counts as delivered
         // ONLY while the session has peers. On a zero-peer island the local
         // node roots the topic itself and echoes the publish straight back —
         // an echo that proves nothing about the network (see pendingSends in
         // the store). With peers, the echo passed through a real root.
         if (useChatStore.getState().pendingSends[envelope.msgId]) {
-          const meshPeers = this.peer?.peers ? this.peer.peers().length : 0;
-          if (meshPeers > 0) useChatStore.getState().confirmSend(envelope.msgId);
+          if (this._meshLinks() > 0) useChatStore.getState().confirmSend(envelope.msgId);
         }
         if (envelope.deleted) {
           // A retracted ad must disappear from DISCOVER live on every
@@ -298,36 +319,12 @@ class AxonaChatClient {
           }
         }
 
-        // Update presence / author cache. lastSeen must come from the
-        // envelope's publish timestamp — replayed history (since:'all')
-        // arrives NOW but was published hours ago; stamping arrival time
-        // would resurrect long-gone users as "online".
-        if (processedPayload && processedPayload.authorClass) {
-          useChatStore.getState().updatePresence(senderId, {
-            handle: processedPayload.handle || 'Anonymous',
-            declaration: processedPayload.authorClass,
-            lastSeen: envelope.ts
-          });
-        }
-
         // Ticker delivery. Carry the envelope's msgId + signer with the ad:
         // retraction needs the msgId to kill and the signer to know whose
         // key may kill it — the payload alone has neither.
         if (isTicker) {
           if (processedPayload && processedPayload.type === 'topic.ad') {
             useChatStore.getState().addAdvertisement({ ...processedPayload, msgId: envelope.msgId, signer: senderId });
-          }
-          return;
-        }
-
-        // Presence delivery
-        if (isPresence) {
-          if (processedPayload && processedPayload.type === 'heartbeat') {
-            useChatStore.getState().updatePresence(senderId, {
-              handle: processedPayload.handle,
-              declaration: processedPayload.declaration,
-              lastSeen: envelope.ts
-            });
           }
           return;
         }
@@ -363,9 +360,7 @@ class AxonaChatClient {
           ...envelope,
           message: processedPayload
         });
-      // Presence is ephemeral — replaying up to 48h of stale heartbeats is
-      // pure noise; everything else wants history.
-      }, { since: isPresence ? 'latest' : 'all' });
+      }, { since: 'all' });
 
       // The session may have been replaced while sub() was resolving. A handle
       // belonging to a dead peer must be STOPPED, never recorded: recording it
@@ -390,7 +385,7 @@ class AxonaChatClient {
       this._seatedTopicIds.add(getTopicId(descriptor));
       this._topicKeyByHex.set(topicId, getTopicId(descriptor));
 
-      const isSpecial = isTicker || isPresence || descriptor.name.endsWith(':raw') || descriptor.name.startsWith('axona:metric:');
+      const isSpecial = isTicker || descriptor.name.endsWith(':raw') || descriptor.name.startsWith('axona:metric:');
       
       if (!isSpecial) {
         try {
@@ -401,9 +396,11 @@ class AxonaChatClient {
               const m = typeof env.message === 'string' ? JSON.parse(env.message) : env.message;
               if (m) {
                 const storeId = getTopicId(descriptor);
+                // The subscriber count the network publishes is NOT kept
+                // (David 2026-12-28: "A user should not know about peers in
+                // a subscribed topic. This is a security issue.").
                 useChatStore.getState().updateTopicMetrics(storeId, {
                   current_count: m.current_count,
-                  subscribers: m.subscribers,
                   bytes: m.bytes
                 });
               }
@@ -481,7 +478,7 @@ class AxonaChatClient {
     // EXACT payload object and the signing handle's authorRef: a replay must
     // re-publish the same bytes under the same author, or it mints a different
     // msgId and stops being idempotent.
-    const meshPeers = this.peer?.peers ? this.peer.peers().length : 0;
+    const meshPeers = this._meshLinks();
     useChatStore.getState().markPendingSend(msgId, {
       topicId: getTopicId(targetDescriptor),
       descriptor: targetDescriptor,
@@ -623,37 +620,38 @@ class AxonaChatClient {
     useChatStore.getState().removeAdvertisement(ad.msgId);   // optimistic local removal
   }
 
-  startPresenceHeartbeat() {
-    this.stopPresenceHeartbeat();
-    const beat = async () => {
-      if (!this.peer) return;
-      const store = useChatStore.getState();
-      const handle = store.currentHandle;
-      const decl = store.currentDeclaration;
-      if (!handle) return;
-
-      try {
-        const activeAuthor = await this.getActiveAuthor();
-        const payload = {
-          type: 'heartbeat',
-          handle: handle.name,
-          declaration: decl
-        };
-        await this.peer.pub(this.heartbeatTopic, payload, { signWith: activeAuthor });
-      } catch {
-        // Suppress heartbeat publish errors
-      }
-    };
-
-    beat();
-    this.presenceInterval = setInterval(beat, 30000);
+  // The network ended a topic (see the delivery callback). The kernel has
+  // already stopped the subscription, so the handle and its seating go. A
+  // channel is then left ENDED until the user presses Resubscribe; the next
+  // reconcile must not quietly start it again. The background ticker has no
+  // place to show a button: it is re-subscribed here, at most once a minute.
+  _onTopicEnded(topicId, descriptor, gen, envelope) {
+    if (gen !== this._peerGen) return;                   // a replaced session's callback
+    this.activeSubscriptions.delete(topicId);
+    const key = this._topicKeyByHex.get(topicId);
+    if (key) this._seatedTopicIds.delete(key);
+    this._topicKeyByHex.delete(topicId);
+    if (descriptor.name === this.tickerTopic.name || descriptor.name.endsWith(':raw')) {
+      const now = Date.now();
+      if (now - this._tickerResubAt >= 60_000) { this._tickerResubAt = now; this.subscribeTo(topicId, descriptor); }
+      return;
+    }
+    this._endedTopicIds.add(topicId);
+    useChatStore.getState().markTopicEnded(getTopicId(descriptor), { at: Date.now(), generation: envelope.generation ?? null });
   }
 
-  stopPresenceHeartbeat() {
-    if (this.presenceInterval) {
-      clearInterval(this.presenceInterval);
-      this.presenceInterval = null;
-    }
+  // The user's Resubscribe. True when a subscription is seated afterwards. On
+  // failure the topic is marked ended again, so the notice and its button stay.
+  async resubscribe(descriptor) {
+    if (!this.peer) return false;
+    const topicId = await this.getTopicHexId(descriptor);
+    const key = getTopicId(descriptor);
+    this._endedTopicIds.delete(topicId);
+    if (!this.activeSubscriptions.has(topicId)) await this.subscribeTo(topicId, descriptor);
+    const seated = this.activeSubscriptions.has(topicId);
+    if (seated) useChatStore.getState().clearTopicEnded(key);
+    else { this._endedTopicIds.add(topicId); useChatStore.getState().markTopicEnded(key, { at: Date.now(), generation: null, failed: true }); }
+    return seated;
   }
 }
 

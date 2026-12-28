@@ -66,7 +66,7 @@ describe('the last-arrival stamp', () => {
     expect(typeof stamp()).toBe('number');
   });
 
-  it('is not written by the shared ticker or presence topics', async () => {
+  it('is not written by the shared ticker topic', async () => {
     const A = makeFakePeer('A'); AxonaChatClient.setPeer(A); await settle();
     for (const [name, h] of A.handlers) if (name !== 'lobby') h(env(Date.now(), 'x-' + name));
     expect(Object.keys(useChatStore.getState().lastArrival)).toEqual([]);

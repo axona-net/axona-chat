@@ -148,8 +148,9 @@ export const useChatStore = create((set, get) => {
   // Map of outputTopicId -> array of raw channel envelopes awaiting approval
   moderationQueue: {},
 
-  // Presence: map of authorId -> { handle, declaration, lastSeen }
-  presence: {},
+  // Channels the NETWORK ended, keyed like topicMetrics: { at, generation, failed? }.
+  // Memory only. The pane shows a notice with a Resubscribe button.
+  endedTopics: {},
   topicMetrics: {},
   // WHEN each channel last HEARD anything (0.116.0), keyed like topicMetrics.
   // Not when its newest message was written: on 2026-11-24 a channel showed a
@@ -379,25 +380,12 @@ export const useChatStore = create((set, get) => {
     });
   },
 
-  updatePresence: (authorId, data) => {
-    set(state => {
-      const prev = state.presence[authorId];
-      // Publish-time recency (data.lastSeen = envelope.ts) — never let a
-      // replayed older heartbeat roll a fresher sighting backwards.
-      const lastSeen = data.lastSeen ?? Date.now();
-      if (prev && prev.lastSeen > lastSeen) return {};
-      return {
-        presence: {
-          ...state.presence,
-          [authorId]: {
-            ...prev,
-            ...data,
-            lastSeen
-          }
-        }
-      };
-    });
-  },
+  markTopicEnded: (storeId, info) => set((state) => ({ endedTopics: { ...state.endedTopics, [storeId]: info } })),
+  clearTopicEnded: (storeId) => set((state) => {
+    if (!(storeId in state.endedTopics)) return state;
+    const next = { ...state.endedTopics }; delete next[storeId];
+    return { endedTopics: next };
+  }),
 
   // Record the resolved, verified author-class for a signer. Called by
   // AxonaChatClient.resolveAuthorClass after a peer.getAuthorClass() pull.

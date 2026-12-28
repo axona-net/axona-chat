@@ -20,7 +20,7 @@ import React from 'react';
 
 const { connect, client, grace } = vi.hoisted(() => ({
   connect: vi.fn(),
-  client: { setPeer: vi.fn(), whenSeated: vi.fn(async () => {}), replayPendingSends: vi.fn(async () => ({ replayed: 0, held: 0, aborted: false })) },
+  client: { setPeer: vi.fn(), setLiveLinks: vi.fn(), whenSeated: vi.fn(async () => {}), replayPendingSends: vi.fn(async () => ({ replayed: 0, held: 0, aborted: false })) },
   grace: { ms: 0 },
 }));
 vi.mock('@axona/protocol/connect.js', () => ({ connect: (...a) => connect(...a) }));

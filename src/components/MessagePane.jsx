@@ -7,7 +7,8 @@ import { usePeer } from '../contexts/PeerContext.jsx';
 import { buildTopicLink } from '../services/topicLink.js';
 
 const MessagePane = ({ onOpenModal, setReplyTarget }) => {
-  const { activeTopic, activeTopicId, messages, currentHandle, moderationQueue, topicMetrics, lastArrival } = useChatStore();
+  const { activeTopic, activeTopicId, messages, currentHandle, moderationQueue, topicMetrics, lastArrival, endedTopics } = useChatStore();
+  const [resubscribing, setResubscribing] = useState(false);
   const { status } = usePeer();
   const advertisedTopics = useChatStore(s => s.advertisedTopics);
   const listRef = useRef(null);
@@ -389,6 +390,27 @@ const MessagePane = ({ onOpenModal, setReplyTarget }) => {
         ) : (
           <div ref={contentRef}>
             {renderThreadNodes(threadTree)}
+          </div>
+        )}
+        {endedTopics[activeTopicId] && (
+          <div role="status" data-testid="topic-ended-notice" style={{
+            margin: '0.8rem 0', padding: '0.6rem 0.8rem', display: 'flex', alignItems: 'center', gap: '0.8rem', flexWrap: 'wrap',
+            border: '1px solid var(--border-color)', borderRadius: '6px', background: 'var(--color-bg)', fontSize: '0.8rem', color: 'var(--color-text)'
+          }}>
+            <span>
+              The network has ended this topic.
+              {endedTopics[activeTopicId].failed ? ' Resubscribing did not work. Try again.' : ''}
+            </span>
+            <button
+              disabled={resubscribing}
+              onClick={async () => {
+                setResubscribing(true);
+                try { await AxonaChatClient.resubscribe(activeTopic); } finally { setResubscribing(false); }
+              }}
+              style={{ fontSize: '0.78rem', padding: '0.3rem 0.7rem', cursor: resubscribing ? 'default' : 'pointer' }}
+            >
+              {resubscribing ? 'Resubscribing…' : 'Resubscribe'}
+            </button>
           </div>
         )}
       </div>

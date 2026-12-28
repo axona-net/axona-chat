@@ -244,8 +244,8 @@ const StatusFooter = ({ onOpenModal }) => {
           peer going quiet never aged out of the count — it only ever moved
           when some unrelated state change happened to re-render this footer.
           A number that is both mislabelled and frozen is worse than no
-          number. Presence data itself is untouched and still drives the
-          per-message live/ghost indicators. */}
+          number. 0.127.0 removed presence itself: no client publishes or reads
+          a heartbeat (David 2026-12-28). */}
     </div>
   );
 };
