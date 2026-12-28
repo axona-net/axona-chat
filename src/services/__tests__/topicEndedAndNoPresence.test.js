@@ -30,12 +30,19 @@ const KEY = `${LOBBY.region}::${LOBBY.name}:${LOBBY.write}`;
 
 const makeFakePeer = (opts = {}) => {
   const p = {
-    handlers: new Map(), subCalls: [], pubCalls: [], failSub: new Set(),
+    handlers: new Map(), subCalls: [], pubCalls: [], failSub: new Set(), open: new Map(), gate: null,
+    // `open` counts handles handed out and not stopped, per topic name. `gate`,
+    // when set, holds sub() for the named topic AFTER the handler is registered,
+    // so a test can fire the handler before the promise resolves.
+    openMetrics: () => [...p.open].filter(([n]) => n.startsWith('axona:metric:')).reduce((t, [, c]) => t + c, 0),
     sub: async (descriptor, handler) => {
       p.subCalls.push(descriptor.name);
       if (p.failSub.has(descriptor.name)) throw new Error('sub refused');
       p.handlers.set(descriptor.name, handler);
-      return { stop: () => {} };
+      if (p.gate && p.gate.name === descriptor.name) await p.gate.promise;
+      p.open.set(descriptor.name, (p.open.get(descriptor.name) || 0) + 1);
+      let stopped = false;
+      return { stop: () => { if (!stopped) { stopped = true; p.open.set(descriptor.name, p.open.get(descriptor.name) - 1); } } };
     },
     pub: async (descriptor, payload) => { p.pubCalls.push({ name: descriptor.name, payload }); return 'fake-msgid'; },
     peers: () => (opts.tableMembers ?? [{}]),
@@ -49,7 +56,7 @@ const lobbyMessages = () => (useChatStore.getState().messages?.[KEY] || []);
 beforeEach(() => {
   AxonaChatClient.setPeer(null);
   AxonaChatClient.setLiveLinks(null);
-  AxonaChatClient._endedTopicIds.clear();
+  AxonaChatClient._endedTopicIds.clear(); AxonaChatClient._endedKeys?.clear();
   AxonaChatClient._tickerResubAt = 0;
   useChatStore.setState({ subscribedTopics: [LOBBY], currentHandle: { name: 'tester', authorId: 'ab'.repeat(32) }, currentDeclaration: 'human',
     endedTopics: {}, topicMetrics: {}, pendingSends: {}, lastArrival: {} });
@@ -163,6 +170,47 @@ describe('a topic the network ended', () => {
     useChatStore.setState({ subscribedTopics: [] });
     await AxonaChatClient.reconcileSubscriptions();
     expect(AxonaChatClient._endedTopicIds.has(hex)).toBe(false);
+  });
+});
+
+// Aster 920e8d94: three faults in the first cut of this branch, each run and seen failing.
+describe('subscription lifecycle around an ended topic (Aster 920e8d94)', () => {
+  const end = (A, g) => A.handlers.get('lobby')({ topic: LOBBY, terminated: true, generation: g, ts: Date.now(), seq: g });
+
+  it('the channel\'s metrics subscription is stopped with it: handles outstanding 1,0,1,1,0', async () => {
+    const A = makeFakePeer(); AxonaChatClient.setPeer(A); await settle();
+    const seen = [A.openMetrics()];
+    end(A, 1); await settle(); seen.push(A.openMetrics());
+    await AxonaChatClient.resubscribe(LOBBY); await settle(); seen.push(A.openMetrics());
+    end(A, 2); await settle(); await AxonaChatClient.resubscribe(LOBBY); await settle(); seen.push(A.openMetrics());
+    useChatStore.setState({ subscribedTopics: [] }); await AxonaChatClient.reconcileSubscriptions(); seen.push(A.openMetrics());
+    expect(seen).toEqual([1, 0, 1, 1, 0]);
+  });
+
+  it('a topic ended BEFORE its sub() resolved is not recorded as active or seated', async () => {
+    const A = makeFakePeer();
+    let release; A.gate = { name: 'lobby', promise: new Promise((r) => { release = r; }) };
+    AxonaChatClient.setPeer(A); await settle();
+    const hex = await AxonaChatClient.getTopicHexId(LOBBY);
+    expect(AxonaChatClient.activeSubscriptions.has(hex)).toBe(false);       // still in flight
+    end(A, 1);
+    expect(ended()).toBeTruthy();
+    release(); await settle();
+    expect(AxonaChatClient.activeSubscriptions.has(hex)).toBe(false);
+    expect(AxonaChatClient._seatedTopicIds.has(KEY)).toBe(false);
+    expect(A.open.get('lobby')).toBe(0);                                    // the late handle was stopped
+    expect(A.openMetrics()).toBe(0);                                        // and no metrics subscription was opened for it
+    expect(ended()).toBeTruthy();
+  });
+
+  it('removing an ended channel and adding it back shows no old notice', async () => {
+    const A = makeFakePeer(); AxonaChatClient.setPeer(A); await settle();
+    end(A, 1); expect(ended()).toBeTruthy();
+    useChatStore.setState({ subscribedTopics: [] }); await AxonaChatClient.reconcileSubscriptions();
+    expect(ended()).toBeUndefined();
+    useChatStore.setState({ subscribedTopics: [LOBBY] }); await AxonaChatClient.reconcileSubscriptions();
+    expect(AxonaChatClient._seatedTopicIds.has(KEY)).toBe(true);
+    expect(ended()).toBeUndefined();
   });
 });
 

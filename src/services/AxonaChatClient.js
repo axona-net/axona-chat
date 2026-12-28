@@ -25,6 +25,7 @@ class AxonaChatClient {
     // to one network-wide topic every 30 seconds and subscribed to everyone
     // else's. Both are gone. Nothing here announces this client.
     this._endedTopicIds = new Set();       // hex ids the NETWORK ended; not re-subscribed until the user asks
+    this._endedKeys = new Map();           // the same ids -> store key, so forgetting one can clear its notice
     this._tickerResubAt = 0;               // last silent re-subscribe of the background ticker
     this._liveLinks = null;                // () => open mesh channels, handed over by PeerContext
     this.tickerTopic = { region: 'eagle', name: 'advertised-topics' };
@@ -217,7 +218,12 @@ class AxonaChatClient {
 
     // A topic the network ended and the user has since removed: forget it.
     for (const id of [...this._endedTopicIds]) {
-      if (!expectedIds.has(id)) this._endedTopicIds.delete(id);
+      if (expectedIds.has(id)) continue;
+      // The NOTICE goes with it (Aster 920e8d94 #3): a channel removed and
+      // added back was seated with the old notice still showing.
+      const k = this._endedKeys.get(id);
+      if (k) useChatStore.getState().clearTopicEnded(k);
+      this._endedTopicIds.delete(id); this._endedKeys.delete(id);
     }
 
     // Unsubscribe from removed topics
@@ -266,12 +272,17 @@ class AxonaChatClient {
       const isTicker = descriptor.name === this.tickerTopic.name;
       const seatedAt = Date.now();   // this session's subscribe to this topic; an envelope written before it is history
 
+      // THIS ATTEMPT (Aster 920e8d94 #2). The peer generation says which session
+      // a callback belongs to, not which subscribe. A topic can be ended before
+      // its own sub() has resolved; without this the late handle was recorded
+      // and the topic read as active and seated under its ended notice.
+      const attempt = { ended: false, sub: null };
       const sub = await peer.sub(descriptor, (envelope) => {
         // THE NETWORK ENDED THIS TOPIC. The kernel delivers one
         // { terminated: true } row and stops the subscription. It is not a
         // message: through 0.126.0 it was stored as an empty one and the
         // channel then heard nothing until a reload.
-        if (envelope && envelope.terminated === true) { this._onTopicEnded(topicId, descriptor, gen, envelope); return; }
+        if (envelope && envelope.terminated === true) { this._onTopicEnded(topicId, descriptor, gen, envelope, attempt); return; }
         // LAST ARRIVAL (0.116.0): a LIVE delivery on a channel, a message or a
         // retraction, is this channel being heard. History replayed after a
         // subscribe is not (Vega ee67400d): it would stamp NOW on a channel
@@ -366,10 +377,11 @@ class AxonaChatClient {
       // belonging to a dead peer must be STOPPED, never recorded: recording it
       // reinstates the exact stale-map failure the generation guard exists to
       // prevent, and can overwrite the live handle for this same topic.
-      if (gen !== this._peerGen) {
+      if (gen !== this._peerGen || attempt.ended) {
         try { sub.stop?.(); } catch { /* already dead */ }
         return;
       }
+      attempt.sub = sub;
       this.activeSubscriptions.set(topicId, sub);
       // POSITIVELY seated: a handle exists on the live peer for this topic.
       // Only this line may add to the set. A sub() that threw lands in the
@@ -408,10 +420,12 @@ class AxonaChatClient {
               console.error('Failed to parse metrics:', err);
             }
           }, { since: 'all' });
-          if (gen !== this._peerGen) {
+          // Ended while the metrics sub was in flight: it must not outlive its channel.
+          if (gen !== this._peerGen || attempt.ended) {
             try { metricsSub.stop?.(); } catch { /* already dead */ }
             return;
           }
+          this._stopMetrics(topicId);                    // never overwrite a live handle (Aster 920e8d94 #1)
           this.activeSubscriptions.set('metrics-' + topicId, metricsSub);
         } catch (err) {
           console.error('Failed to subscribe to metrics for ' + descriptor.name, err);
@@ -625,8 +639,22 @@ class AxonaChatClient {
   // channel is then left ENDED until the user presses Resubscribe; the next
   // reconcile must not quietly start it again. The background ticker has no
   // place to show a button: it is re-subscribed here, at most once a minute.
-  _onTopicEnded(topicId, descriptor, gen, envelope) {
+  _stopMetrics(topicId) {
+    const m = this.activeSubscriptions.get('metrics-' + topicId);
+    if (!m) return;
+    try { m.stop?.(); } catch { /* already dead */ }
+    this.activeSubscriptions.delete('metrics-' + topicId);
+  }
+
+  _onTopicEnded(topicId, descriptor, gen, envelope, attempt) {
     if (gen !== this._peerGen) return;                   // a replaced session's callback
+    if (attempt) {
+      // An EARLIER attempt's callback must not end the subscription that replaced it.
+      const live = this.activeSubscriptions.get(topicId);
+      if (attempt.sub && live && live !== attempt.sub) return;
+      attempt.ended = true;
+    }
+    this._stopMetrics(topicId);                          // the channel's metrics subscription goes with it
     this.activeSubscriptions.delete(topicId);
     const key = this._topicKeyByHex.get(topicId);
     if (key) this._seatedTopicIds.delete(key);
@@ -636,7 +664,7 @@ class AxonaChatClient {
       if (now - this._tickerResubAt >= 60_000) { this._tickerResubAt = now; this.subscribeTo(topicId, descriptor); }
       return;
     }
-    this._endedTopicIds.add(topicId);
+    this._endedTopicIds.add(topicId); this._endedKeys.set(topicId, getTopicId(descriptor));
     useChatStore.getState().markTopicEnded(getTopicId(descriptor), { at: Date.now(), generation: envelope.generation ?? null });
   }
 
@@ -646,11 +674,11 @@ class AxonaChatClient {
     if (!this.peer) return false;
     const topicId = await this.getTopicHexId(descriptor);
     const key = getTopicId(descriptor);
-    this._endedTopicIds.delete(topicId);
+    this._endedTopicIds.delete(topicId); this._endedKeys.delete(topicId);
     if (!this.activeSubscriptions.has(topicId)) await this.subscribeTo(topicId, descriptor);
     const seated = this.activeSubscriptions.has(topicId);
     if (seated) useChatStore.getState().clearTopicEnded(key);
-    else { this._endedTopicIds.add(topicId); useChatStore.getState().markTopicEnded(key, { at: Date.now(), generation: null, failed: true }); }
+    else { this._endedTopicIds.add(topicId); this._endedKeys.set(topicId, key); useChatStore.getState().markTopicEnded(key, { at: Date.now(), generation: null, failed: true }); }
     return seated;
   }
 }
