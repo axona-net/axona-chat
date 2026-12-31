@@ -1,7 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useEditor, EditorContent } from '@tiptap/react';
-import StarterKit from '@tiptap/starter-kit';
-import { Markdown } from '@tiptap/markdown';
+import { composerExtensions } from './composerMarkdown.js';
 import { useChatStore } from '../stores/useChatStore.js';
 import { useHandle } from '../contexts/HandleContext.jsx';
 import AxonaChatClient from '../services/AxonaChatClient.js';
@@ -61,14 +60,9 @@ const Composer = ({ replyTarget, clearReplyTargets, onOpenModal }) => {
   const rawRef = useRef(null);
 
   const editor = useEditor({
-    extensions: [
-      StarterKit,
-      Markdown.configure({
-        html: false,
-        transformCopiedText: true,
-        transformPastedText: true
-      })
-    ],
+    // Paste and fenced-block typing rules live in composerMarkdown.js, with
+    // the reason each exists.
+    extensions: composerExtensions(),
     content: '',
     editorProps: {
       attributes: {
