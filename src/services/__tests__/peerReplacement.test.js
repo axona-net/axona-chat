@@ -69,6 +69,7 @@ const pendingLobby = () => ({
 
 describe('setPeer — peer replacement re-seats subscriptions', () => {
   beforeEach(() => {
+    AxonaChatClient._metricsAsked?.clear();   // 0.130.0: metrics are asked once per app start; each test is a fresh start
     useChatStore.setState({
       subscribedTopics: [{ region: 'eagle', name: 'lobby', write: 'open' }],
       currentHandle: null,
@@ -101,7 +102,10 @@ describe('setPeer — peer replacement re-seats subscriptions', () => {
     // Old handles stopped — the dead session holds nothing.
     expect(peerA.stopped.length).toBe(seatedOnA);
     // New peer got the SUBs — the rebuilt session actually hears the network.
-    expect(peerB.subCalls.length).toBeGreaterThanOrEqual(3);
+    // 0.130.0 (David 2026-12-30): lobby + ticker. The channel's METRICS are not
+    // asked for again on a replaced peer; they were asked once, on A.
+    expect(peerB.subCalls.length).toBeGreaterThanOrEqual(2);
+    expect(peerB.subCalls.filter((n) => String(n).startsWith('axona:metric:'))).toEqual([]);
     // And the live map points at B's handles only.
     expect(AxonaChatClient.activeSubscriptions.size).toBe(peerB.subCalls.length);
     AxonaChatClient.setPeer(null);
@@ -138,7 +142,7 @@ describe('setPeer — peer replacement re-seats subscriptions', () => {
     // Every handle in the live map belongs to B. Pre-fix, A's late handles
     // are here instead.
     const owners = [...AxonaChatClient.activeSubscriptions.values()].map(h => h.owner);
-    expect(owners.length).toBeGreaterThanOrEqual(3);
+    expect(owners.length).toBeGreaterThanOrEqual(2);   // 0.130.0: lobby + ticker; metrics were asked once, on A
     expect(owners.every(o => o === 'B')).toBe(true);
     expect(owners).not.toContain('A');
     // And the late arrivals were stopped rather than leaked.

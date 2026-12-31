@@ -34,6 +34,8 @@ class AxonaChatClient {
     this._peerGen = 0;                     // bumped on every peer replacement
     this._seated = Promise.resolve();      // resolves when the current peer's SUBs are seated
     this._seatedTopicIds = new Set();      // topicIds POSITIVELY seated on the current peer
+    this._metricsAsked = new Set();        // hex ids whose metrics were asked for since the app started (0.130.0): once each
+    this.METRICS_ONCE_WAIT_MS = 60_000;    // how long the one request stays open with no reading
     this._topicKeyByHex = new Map();       // protocol hex id -> store key, so a
                                            // stopped subscription can find the
                                            // seating entry it must retire
@@ -399,11 +401,29 @@ class AxonaChatClient {
 
       const isSpecial = isTicker || descriptor.name.endsWith(':raw') || descriptor.name.startsWith('axona:metric:');
       
-      if (!isSpecial) {
+      // METRICS ARE ASKED FOR ONCE (0.130.0; David 2026-12-30: "Chat should stop
+      // requesting metrics after it first starts."). Through 0.129.0 every open
+      // channel held a metrics subscription for as long as it was open, and each
+      // one is a lease its root keeps publishing counts for. Now: one request
+      // per channel per app start. The first reading is kept and the
+      // subscription is stopped; with no reading it is stopped when the wait
+      // runs out. A re-subscribe or a replaced peer does not ask again.
+      if (!isSpecial && !this._metricsAsked.has(topicId)) {
+        this._metricsAsked.add(topicId);
         try {
           const hexId = await this.getTopicHexId(descriptor);
           const metricsDescriptor = metricTopic(hexId);
+          let done = false, handle = null, timer = null;
+          const finish = () => {
+            done = true;
+            if (timer) { clearTimeout(timer); timer = null; }
+            if (handle) {
+              try { handle.stop?.(); } catch { /* already dead */ }
+              if (this.activeSubscriptions.get('metrics-' + topicId) === handle) this.activeSubscriptions.delete('metrics-' + topicId);
+            }
+          };
           const metricsSub = await peer.sub(metricsDescriptor, (env) => {
+            if (done) return;                              // one reading; a late one changes nothing
             try {
               const m = typeof env.message === 'string' ? JSON.parse(env.message) : env.message;
               if (m) {
@@ -415,18 +435,22 @@ class AxonaChatClient {
                   current_count: m.current_count,
                   bytes: m.bytes
                 });
+                finish();
               }
             } catch (err) {
               console.error('Failed to parse metrics:', err);
             }
           }, { since: 'all' });
+          handle = metricsSub;
           // Ended while the metrics sub was in flight: it must not outlive its channel.
-          if (gen !== this._peerGen || attempt.ended) {
+          if (gen !== this._peerGen || attempt.ended || done) {
             try { metricsSub.stop?.(); } catch { /* already dead */ }
             return;
           }
           this._stopMetrics(topicId);                    // never overwrite a live handle (Aster 920e8d94 #1)
           this.activeSubscriptions.set('metrics-' + topicId, metricsSub);
+          timer = setTimeout(finish, this.METRICS_ONCE_WAIT_MS);
+          if (timer && typeof timer.unref === 'function') timer.unref();
         } catch (err) {
           console.error('Failed to subscribe to metrics for ' + descriptor.name, err);
         }

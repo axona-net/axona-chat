@@ -58,6 +58,7 @@ beforeEach(() => {
   AxonaChatClient.setLiveLinks(null);
   AxonaChatClient._endedTopicIds.clear(); AxonaChatClient._endedKeys?.clear();
   AxonaChatClient._tickerResubAt = 0;
+  AxonaChatClient._metricsAsked?.clear();
   useChatStore.setState({ subscribedTopics: [LOBBY], currentHandle: { name: 'tester', authorId: 'ab'.repeat(32) }, currentDeclaration: 'human',
     endedTopics: {}, topicMetrics: {}, pendingSends: {}, lastArrival: {} });
 });
@@ -177,14 +178,16 @@ describe('a topic the network ended', () => {
 describe('subscription lifecycle around an ended topic (Aster 920e8d94)', () => {
   const end = (A, g) => A.handlers.get('lobby')({ topic: LOBBY, terminated: true, generation: g, ts: Date.now(), seq: g });
 
-  it('the channel\'s metrics subscription is stopped with it: handles outstanding 1,0,1,1,0', async () => {
+  // 0.130.0 (David 2026-12-30): metrics are asked for ONCE per channel per app start, so a
+  // re-subscribe opens no second metrics subscription. This read 1,0,1,1,0 through 0.129.0.
+  it('the channel\'s metrics subscription is stopped with it, and not opened again: handles outstanding 1,0,0,0,0', async () => {
     const A = makeFakePeer(); AxonaChatClient.setPeer(A); await settle();
     const seen = [A.openMetrics()];
     end(A, 1); await settle(); seen.push(A.openMetrics());
     await AxonaChatClient.resubscribe(LOBBY); await settle(); seen.push(A.openMetrics());
     end(A, 2); await settle(); await AxonaChatClient.resubscribe(LOBBY); await settle(); seen.push(A.openMetrics());
     useChatStore.setState({ subscribedTopics: [] }); await AxonaChatClient.reconcileSubscriptions(); seen.push(A.openMetrics());
-    expect(seen).toEqual([1, 0, 1, 1, 0]);
+    expect(seen).toEqual([1, 0, 0, 0, 0]);
   });
 
   it('a topic ended BEFORE its sub() resolved is not recorded as active or seated', async () => {
